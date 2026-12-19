@@ -1,0 +1,50 @@
+-- The FreakScript prelude: built-in methods that call back into scripts.
+-- tools/gen_prelude.py turns this file into prelude_source() in core.fk.
+task __list_map(self, f) {
+    pilot out = []
+    for each x in self { out.push(f(x)) }
+    give back out
+}
+task __list_filter(self, f) {
+    pilot out = []
+    for each x in self {
+        if f(x) { out.push(x) }
+    }
+    give back out
+}
+task __list_reduce(self, init, f) {
+    pilot acc = init
+    for each x in self { acc = f(acc, x) }
+    give back acc
+}
+task __list_each(self, f) {
+    for each x in self { f(x) }
+}
+task __list_any(self, f) {
+    for each x in self {
+        if f(x) { give back true }
+    }
+    give back false
+}
+task __list_all(self, f) {
+    for each x in self {
+        if not f(x) { give back false }
+    }
+    give back true
+}
+task __list_find(self, f) {
+    for each x in self {
+        if f(x) { give back some(x) }
+    }
+    give back nobody
+}
+task __list_sort_by(self, f) {
+    __sort_by_keys(self, self.map(f))
+}
+task __box_map(self, f) {
+    when self {
+        some(x) -> give back some(f(x))
+        ok(x) -> give back ok(f(x))
+        _ -> give back self
+    }
+}

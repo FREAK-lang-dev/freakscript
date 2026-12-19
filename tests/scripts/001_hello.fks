@@ -1,0 +1,4 @@
+say "hello pilot"
+say 1 + 2 * 3
+--> hello pilot
+--> 7

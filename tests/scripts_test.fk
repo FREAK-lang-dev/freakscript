@@ -1,0 +1,76 @@
+-- Runs every tests/scripts/*.fks. Expected output lives in the script as
+-- "--> " comment lines; "--! " is the expected curse or load error text
+-- (a prefix is enough).
+use self::core::{fks_reset, fks_load, fks_run, fks_error, fks_error_line, fks_capture_output, fks_output, fks_grant_all}
+use std::test::{test_assert}
+
+task expected_lines(src: word, mark: word) -> List<word> {
+    pilot mut out: List<word> = []
+    pilot lines = src.split("\n")
+    for each k in 0..lines.length() {
+        pilot l: word = lines[k]
+        pilot t = l.trim()
+        if t.starts_with(mark) { out.push(t.substring(mark.byte_length(), t.byte_length() - mark.byte_length())) }
+    }
+    give back out
+}
+
+task run_one(path: word) -> bool {
+    pilot r = fs::read_checked(path)
+    pilot mut src = ""
+    check result r {
+        ok(text) -> { src = text }
+        err(e) -> {
+            say "cannot read " + path + ": " + e
+            give back false
+        }
+    }
+    fks_reset()
+    fks_grant_all()
+    fks_capture_output(true)
+    pilot mut st = 3
+    if fks_load(path, src) { st = fks_run() }
+    pilot output = fks_output()
+    pilot want_out = expected_lines(src, "--> ")
+    pilot want_err = expected_lines(src, "--! ")
+    pilot mut b = ByteBuffer::with_capacity(256)
+    for each k in 0..want_out.length() {
+        b.write_word(want_out[k])
+        b.write_word("\n")
+    }
+    pilot want = b.to_word()
+    b.release()
+    pilot mut good = output == want
+    if want_err.length() > 0 {
+        good = good and st != 0 and fks_error().starts_with(want_err[0])
+    } else {
+        good = good and st == 0
+    }
+    if not good {
+        say "FAIL " + path + " (status " + st.to_word() + ")"
+        if st != 0 { say "  error: " + fks_error() + " (line " + fks_error_line().to_word() + ")" }
+        say "  want:"
+        say want
+        say "  got:"
+        say output
+    }
+    give back good
+}
+
+task main() {
+    pilot listing = fs::list_dir_checked("tests/scripts")
+    pilot mut names: List<word> = []
+    if fs::result_ok(listing) {
+        for each k in 0..fs::result_count(listing) {
+            pilot n = fs::result_entry(listing, k)
+            if n.ends_with(".fks") { names.push(n) }
+        }
+    }
+    fs::result_release(listing)
+    pilot mut passed = 0
+    for each k in 0..names.length() {
+        if run_one("tests/scripts/" + names[k]) { passed += 1 }
+    }
+    say "scripts: " + passed.to_word() + "/" + names.length().to_word()
+    test_assert("every script matches", passed == names.length())
+}
