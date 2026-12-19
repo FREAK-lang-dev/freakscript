@@ -1,0 +1,59 @@
+doctrine Greeter {
+    task greet(self) -> word
+    task wave(self) -> word => "*waves*"
+}
+shape Pilot { name: word }
+impl Greeter for Pilot {
+    task greet(self) -> word => "I am {self.name}"
+}
+pilot t = Pilot { name: "Takeru" }
+say t.greet()
+say t.wave()
+say t.implements(Greeter)
+say 5.implements(Greeter)
+shape Vec { x: int, y: int }
+impl Add for Vec {
+    task add(self, o) => Vec { x: self.x + o.x, y: self.y + o.y }
+}
+impl Eq for Vec {
+    task equals(self, o) => self.x == o.x
+}
+impl Ord for Vec {
+    task compare(self, o) => self.x - o.x
+}
+impl Neg for Vec {
+    task neg(self) => Vec { x: 0 - self.x, y: 0 - self.y }
+}
+pilot a = Vec { x: 1, y: 2 }
+pilot b = Vec { x: 10, y: 20 }
+say a + b
+say a == Vec { x: 1, y: 99 }
+say a != b
+say a < b
+say b <= a
+say -a
+shape Grid { cells: List<int> }
+impl Index for Grid {
+    task index(self, i) => self.cells[i] * 100
+}
+impl IndexMut for Grid {
+    task set_index(self, i, v) {
+        self.cells[i] = v + 1
+    }
+}
+pilot g = Grid { cells: [1, 2, 3] }
+say g[1]
+g[0] = 41
+say g.cells
+--> I am Takeru
+--> *waves*
+--> true
+--> false
+--> Vec { x: 11, y: 22 }
+--> true
+--> true
+--> true
+--> false
+--> Vec { x: -1, y: -2 }
+--> 200
+--> [42, 2, 3]

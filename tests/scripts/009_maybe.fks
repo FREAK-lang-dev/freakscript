@@ -1,0 +1,53 @@
+task find(xs, want) {
+    for each x in xs {
+        if x == want { give back some(x) }
+    }
+    give back nobody
+}
+check find([1, 2, 3], 2) {
+    got x -> say "found {x}"
+    nobody -> say "nobody home"
+}
+check find([1, 2, 3], 9) {
+    got x -> say "found {x}"
+    nobody -> say "nobody home"
+}
+task parse(w) {
+    when w.parse_int() {
+        some(n) -> give back ok(n)
+        _ -> give back err("not a number: {w}")
+    }
+}
+check result parse("42") {
+    ok(v) -> say v
+    err(e) -> say "failed: {e}"
+}
+check result parse("x") {
+    ok(v) -> say v
+    err(e) -> say "failed: {e}"
+}
+task sum_two(a, b) {
+    pilot x = parse(a)?
+    pilot y = parse(b)?
+    give back ok(x + y)
+}
+say sum_two("1", "2")
+say sum_two("1", "nope")
+say nobody or else 5
+say some(3) or else 5
+say err("x") or else "fallback"
+say ok(1).is_ok()
+say some(2).map(|v| v + 1)
+say nobody.unwrap_or(7)
+--> found 2
+--> nobody home
+--> 42
+--> failed: not a number: x
+--> ok(3)
+--> err("not a number: nope")
+--> 5
+--> 3
+--> fallback
+--> true
+--> some(3)
+--> 7

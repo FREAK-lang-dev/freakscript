@@ -1,0 +1,6 @@
+task main(args) {
+    say "main with {args.length()} args"
+}
+say "top"
+--> top
+--> main with 0 args

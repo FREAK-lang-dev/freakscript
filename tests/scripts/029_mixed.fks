@@ -1,0 +1,2 @@
+say "a" + 1
+--! can't add word and int: use interpolation

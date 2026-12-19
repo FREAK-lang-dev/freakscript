@@ -1,0 +1,55 @@
+pilot w = "  Héllo World  "
+say w.trim()
+say w.trim().length()
+say w.trim().byte_length()
+say "abc".upper()
+say "a,b,,c".split(",")
+say "hello".contains("ell")
+say "hello".index_of("l")
+say "hello".replace("l", "L")
+say "hello".slice(1, 3)
+say "ab".repeat(3)
+say "héllo".reverse()
+say "42".to_int() + 1
+say "3.5".to_num()
+say "x1".parse_int()
+say "héllo".char_at(1)
+say "héllo"[1]
+say "one\ntwo".lines()
+say "".is_empty()
+say len("héllo")
+say 5.to_word() + "!"
+say 3.14159.to_fixed(2)
+say 2.5.round()
+say (-2.5).round()
+say 7.9.to_int()
+say math::sqrt(16.0)
+say math::pi > 3.14
+say math::max(3, 9)
+--> Héllo World
+--> 11
+--> 12
+--> ABC
+--> ["a", "b", "", "c"]
+--> true
+--> some(2)
+--> heLLo
+--> el
+--> ababab
+--> olléh
+--> 43
+--> 3.5
+--> nobody
+--> é
+--> é
+--> ["one", "two"]
+--> true
+--> 5
+--> 5!
+--> 3.14
+--> 3
+--> -3
+--> 7
+--> 4
+--> true
+--> 9

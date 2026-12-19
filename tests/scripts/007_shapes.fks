@@ -1,0 +1,53 @@
+shape Point { x: num, y: num }
+impl Point {
+    task length(self) -> num => (self.x * self.x + self.y * self.y).sqrt()
+    task origin() -> Point => Point { x: 0.0, y: 0.0 }
+    task moved(self, dx) {
+        give back Point { x: self.x + dx, y: self.y }
+    }
+}
+pilot p = Point { x: 3.0, y: 4.0 }
+say p.length()
+p.x = 6.0
+say p.x
+say p
+say Point::origin()
+say p.moved(1.0).x
+pilot x = 1.0
+pilot y = 2.0
+say Point { x, y }
+variant Contact {
+    Soldier { id: int, position: num }
+    Laser
+    Fort { armor: int, hive: word }
+}
+task describe(c) {
+    when c {
+        Contact::Soldier { id, .. } -> say "soldier {id}"
+        Contact::Laser -> say "smoke now"
+        Contact::Fort { hive, .. } -> say "cosmo on {hive}"
+    }
+}
+describe(Contact::Soldier { id: 7, position: 1.5 })
+describe(Contact::Laser)
+describe(Contact::Fort { armor: 3, hive: "Kashgar" })
+say Contact::Fort { armor: 3, hive: "Kashgar" }
+say Contact::Laser
+pilot f = Contact::Fort { armor: 9, hive: "Minsk" }
+say f.armor
+say type_of(p)
+say type_of(f)
+--> 5
+--> 6
+--> Point { x: 6, y: 4 }
+--> Point { x: 0, y: 0 }
+--> 7
+--> Point { x: 1, y: 2 }
+--> soldier 7
+--> smoke now
+--> cosmo on Kashgar
+--> Contact::Fort { armor: 3, hive: "Kashgar" }
+--> Contact::Laser
+--> 9
+--> Point
+--> Contact

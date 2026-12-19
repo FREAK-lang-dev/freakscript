@@ -321,7 +321,8 @@ pilot hello = || say "hi"
   if the outer binding changes, the closure sees it, and the closure may
   assign to it. The FREAK capture modes `copy`, `move`, `mut` are accepted;
   `copy` captures a snapshot of each captured binding's value at creation,
-  `move` and `mut` mean the default.
+  `move` and `mut` mean the default. Top-level bindings are globals, not captures:
+  a closure always sees their current value, `copy` or not.
 - `give back` without a value, or falling off the end, returns `nobody` (a
   `=>` body returns its expression).
 - Calling a task with the wrong number of arguments is a curse.

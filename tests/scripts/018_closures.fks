@@ -1,0 +1,42 @@
+pilot fs = []
+for each i in 0..3 { fs.push(|| i * 10) }
+say fs.map(|f| f())
+task outer() {
+    pilot a = 1
+    task middle() {
+        pilot b = 2
+        give back || a + b
+    }
+    give back middle()
+}
+say outer()()
+task counter_pair() {
+    pilot mut n = 0
+    pilot inc = || { n += 1 }
+    pilot get = || n
+    give back (inc, get)
+}
+pilot (inc, get) = counter_pair()
+inc()
+inc()
+say get()
+task countdown(n) {
+    task go(k) {
+        if k == 0 { give back "liftoff" }
+        give back go(k - 1)
+    }
+    give back go(n)
+}
+say countdown(5)
+pilot adder = task (a, b) => a + b
+say adder(2, 2)
+say [3, 1, 2].map(|x| {
+    pilot y = x * 2
+    give back y + 1
+})
+--> [0, 10, 20]
+--> 3
+--> 2
+--> liftoff
+--> 4
+--> [7, 3, 5]

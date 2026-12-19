@@ -1,0 +1,8 @@
+task f(a: int) -> int => a + 1
+say f(1)
+pilot n: num = 3
+say n
+say f("x")
+--> 2
+--> 3
+--! Expected int, got word. That's not who you are.

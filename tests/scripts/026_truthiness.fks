@@ -1,0 +1,2 @@
+if 1 { say "no" }
+--! a condition needs a bool, got int. There is no truthiness here.

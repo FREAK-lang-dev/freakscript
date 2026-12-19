@@ -1,0 +1,18 @@
+pilot x = 10
+pilot mut y = 3
+y += 4
+fixed pilot LIMIT = 100
+say x + y
+say LIMIT - x
+pilot w: word = "pilot"
+say "hello {w}, x is {x * 2}"
+say "braces \{ stay \}"
+pilot (a, b) = (1, "two")
+say a
+say b
+--> 17
+--> 90
+--> hello pilot, x is 20
+--> braces { stay }
+--> 1
+--> two

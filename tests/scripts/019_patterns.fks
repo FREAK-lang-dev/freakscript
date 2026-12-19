@@ -1,0 +1,67 @@
+task kind(v) {
+    give back when v {
+        nobody -> "nobody"
+        true -> "yes"
+        0 -> "zero"
+        1..10 -> "small"
+        "hi" -> "greeting"
+        (0, y) -> "on the y axis at {y}"
+        (x, y) if x == y -> "diagonal {x}"
+        (x, y) -> "point {x},{y}"
+        [] -> "empty list"
+        [a] -> "one: {a}"
+        [a, b] -> "two: {a} {b}"
+        some(inner) -> "some of {inner}"
+        ok(x) -> "ok {x}"
+        err(e) -> "err {e}"
+        _ -> "other"
+    }
+}
+say kind(nobody)
+say kind(true)
+say kind(0)
+say kind(5)
+say kind("hi")
+say kind((0, 4))
+say kind((3, 3))
+say kind((1, 2))
+say kind([])
+say kind([9])
+say kind([1, 2])
+say kind([1, 2, 3])
+say kind(some(1))
+say kind(ok(2))
+say kind(err("bad"))
+say kind(3.5)
+pilot total = when (2, 3) {
+    (a, b) -> {
+        pilot s = a + b
+        s * 10
+    }
+}
+say total
+for each n in 0..4 {
+    when n {
+        2 -> break
+        _ -> say "n {n}"
+    }
+}
+--> nobody
+--> yes
+--> zero
+--> small
+--> greeting
+--> on the y axis at 4
+--> diagonal 3
+--> point 1,2
+--> empty list
+--> one: 9
+--> two: 1 2
+--> other
+--> some of 1
+--> ok 2
+--> err bad
+--> small
+--> 50
+--> n 0
+--> n 1

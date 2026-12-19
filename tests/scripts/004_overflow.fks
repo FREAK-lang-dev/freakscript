@@ -1,0 +1,5 @@
+pilot big = 9223372036854775807
+say big
+say big + 1
+--> 9223372036854775807
+--! integer overflow

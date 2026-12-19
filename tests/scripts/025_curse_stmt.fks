@@ -1,0 +1,3 @@
+assert(1 + 1 == 2, "math works")
+curse "Kasumi saw everything"
+--! Kasumi saw everything

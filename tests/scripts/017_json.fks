@@ -1,0 +1,18 @@
+pilot r = json::parse("\{\"a\": [1, 2.5, true, null], \"b\": \"x\\ny\"\}")
+check result r {
+    ok(v) -> {
+        say v["a"]
+        say v["b"]
+        say json::stringify(v)
+    }
+    err(e) -> say e
+}
+say json::parse("[1,").is_err()
+shape P { name: word }
+say json::stringify(P { name: "Yui" })
+--> [1, 2.5, true, nobody]
+--> x
+--> y
+--> {"a":[1,2.5,true,null],"b":"x\ny"}
+--> true
+--> {"name":"Yui"}

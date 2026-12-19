@@ -1,0 +1,6 @@
+pilot r = err("the gate is shut")
+say "before"
+pilot v = r?
+say "after"
+--> before
+--! the gate is shut

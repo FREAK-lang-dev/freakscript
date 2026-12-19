@@ -1,0 +1,68 @@
+pilot x = 7
+if x > 10 { say "big" } else if x > 5 { say "medium" } else { say "small" }
+when x {
+    1 -> say "one"
+    2, 3 -> say "two or three"
+    4..=9 -> say "a few"
+    _ -> say "many"
+}
+pilot label = when x {
+    0 -> "down"
+    _ if x < 20 -> "critical"
+    _ -> "fine"
+}
+say label
+pilot mut i = 0
+while i < 3 {
+    say i
+    i += 1
+}
+repeat 2 times { say "hi" }
+repeat 3 times with k { say k * 10 }
+pilot mut n = 0
+repeat until n >= 2 { n += 1 }
+say n
+for each v in [5, 6] { say v }
+for each j in 0..10 step 4 { say j }
+for each j in 1..=3 { write j }
+say ""
+for each c in "héllo" { write c + "." }
+say ""
+pilot mut power = 0
+training arc until power >= 9000 max 100 sessions { power += 1000 }
+say power
+for (pilot q = 0; q < 3; q += 1) {
+    if q == 1 { continue }
+    say "q {q}"
+}
+for each z in 0..100 {
+    if z == 2 { break }
+    say "z {z}"
+}
+pilot big = if x > 3 { "yes" } else { "no" }
+say big
+--> medium
+--> a few
+--> critical
+--> 0
+--> 1
+--> 2
+--> hi
+--> hi
+--> 0
+--> 10
+--> 20
+--> 2
+--> 5
+--> 6
+--> 0
+--> 4
+--> 8
+--> 123
+--> h.é.l.l.o.
+--> 9000
+--> q 0
+--> q 2
+--> z 0
+--> z 1
+--> yes

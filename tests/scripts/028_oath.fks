@@ -1,0 +1,4 @@
+doctrine Pilotable { task sortie(self) }
+shape TSF { model: word }
+impl Pilotable for TSF { }
+--! You swore an oath to Pilotable and forgot sortie.

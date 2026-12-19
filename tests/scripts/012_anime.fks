@@ -1,0 +1,51 @@
+task mission() {
+    eventually { say "debrief" }
+    say "launch"
+    give back 1
+}
+mission()
+{
+    eventually { say "second" }
+    eventually { say "first" }
+    say "body"
+}
+for each i in 0..2 {
+    eventually { say "end {i}" }
+    if i == 0 { continue }
+    say "loop {i}"
+}
+isekai {
+    pilot hp = 100
+    pilot secret = 1
+} bringing back { hp }
+say hp
+deus_ex_machina "and just when every hope was lost the whole squadron came back from the dead with a brand new railgun prototype in hand" {
+    say "saved"
+}
+knowing this will hurt, say "ouch"
+sadly say "rain"
+for science, say "data"
+@protagonist
+task hero() => "me"
+say hero()
+prob[1.0] chance { say "always" }
+prob[0.0] chance { say "never" }
+task flagged() {
+    foreshadow pilot gun = 1
+    give back 0
+}
+--> launch
+--> debrief
+--> body
+--> first
+--> second
+--> end 0
+--> loop 1
+--> end 1
+--> 100
+--> saved
+--> ouch
+--> rain
+--> data
+--> me
+--> always

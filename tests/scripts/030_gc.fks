@@ -1,0 +1,13 @@
+pilot mut keep = []
+for each i in 0..20000 {
+    pilot junk = [i, i + 1, "x{i}", {"k": i}]
+    if i % 1000 == 0 { keep.push(junk) }
+}
+say keep.length()
+say keep[19][2]
+pilot mut s = ""
+for each i in 0..2000 { s = s + "ab" }
+say s.length()
+--> 20
+--> x19000
+--> 4000

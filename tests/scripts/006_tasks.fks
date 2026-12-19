@@ -1,0 +1,60 @@
+task add(a: int, b: int) -> int {
+    give back a + b
+}
+task double(x) => x * 2
+task shout(w: word)
+    say w.upper()
+done
+say add(2, 3)
+say double(21)
+shout("hai")
+pilot triple = |x| x * 3
+say triple(5)
+pilot clamp = |x, lo, hi| {
+    if x < lo { give back lo }
+    if x > hi { give back hi }
+    give back x
+}
+say clamp(50, 0, 10)
+task fib(n) {
+    if n < 2 { give back n }
+    give back fib(n - 1) + fib(n - 2)
+}
+say fib(20)
+task make_counter() {
+    pilot mut count = 0
+    give back || {
+        count += 1
+        give back count
+    }
+}
+pilot c = make_counter()
+c()
+c()
+say c()
+task capture_modes() {
+    pilot mut seen = 1
+    pilot snap = copy || seen
+    pilot live = || seen
+    seen = 2
+    say snap()
+    say live()
+}
+capture_modes()
+say 5 |> double
+say 3 |> add(4)
+say [1, 2, 3].map(|v| v * v)
+say add
+--> 5
+--> 42
+--> HAI
+--> 15
+--> 10
+--> 6765
+--> 3
+--> 1
+--> 2
+--> 10
+--> 7
+--> [1, 4, 9]
+--> <task add>
