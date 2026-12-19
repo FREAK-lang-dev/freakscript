@@ -1,0 +1,8 @@
+use self::helpers
+use self::helpers::{greet}
+use self::sub::thing
+say greet("Yuuko")
+say helpers::greet("Marimo")
+say thing::wrapped("Sumika")
+say helpers::calls
+say helpers::badge("captain")

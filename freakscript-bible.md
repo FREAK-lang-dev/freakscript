@@ -478,6 +478,10 @@ annotation). A curse unwinds the whole script; there is no `try`/`catch`.
   `use self::helpers::{greet}` binds `greet`. `use self::sub::thing` loads
   `sub/thing.fks`. Every top-level task, shape, variant, doctrine and
   binding of a module is visible to the importer. A load cycle is a curse.
+  In v0.1 a module loads when its `use` runs, after the importer was
+  compiled, so the importer reaches a module's shapes and variants through
+  the module's tasks (`helpers::badge("captain")`), not with literals or
+  patterns of its own (🔜 v0.2: modules compile with their importer).
 - Hosts decide where modules come from (§14.5). The CLI loads files.
 - 🔜 Hangar packages: `use pkg::module` from `hangar.toml` dependencies with
   `kind = "script"`.

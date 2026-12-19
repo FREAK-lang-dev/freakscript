@@ -1,0 +1,11 @@
+task on_open(path, lines) {
+    pilot ok_ = ide::confirm("open {path}?")
+    if not ok_ { give back "refused" }
+    give back "opened {path} with {lines} lines"
+}
+task total(xs) => xs.sum()
+task spin() {
+    pilot mut n = 0
+    while true { n += 1 }
+}
+task peek() => fs::exists("x")

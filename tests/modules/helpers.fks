@@ -1,0 +1,8 @@
+pilot mut calls = 0
+task greet(name) {
+    calls += 1
+    give back "hello {name}"
+}
+shape Badge { rank: word }
+task badge(rank) => Badge { rank }
+say "helpers loaded"

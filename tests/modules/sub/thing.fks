@@ -1,0 +1,2 @@
+use self::helpers::{greet}
+task wrapped(n) => "[" + greet(n) + "]"

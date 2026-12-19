@@ -72,3 +72,4 @@ fks_live_objects = "core::fks_live_objects"
 
 [tests]
 scripts = "tests/scripts_test.fk"
+api = "tests/api_test.fk"

@@ -1,0 +1,88 @@
+use self::core::{fks_reset, fks_load, fks_run, fks_call, fks_resume, fks_error, fks_capture_output, fks_output, fks_clear_output, fks_host_task, fks_host_name, fks_arg_count, fks_arg_word, fks_return_bool, fks_return_word, fks_push_word, fks_push_int, fks_push_json, fks_result_word, fks_result_int, fks_result_json, fks_set_budget, fks_grant, fks_host_modules, fks_set_module_root, fks_global_json, fks_set_global_json, fks_collect, fks_heap_cells}
+use std::test::{test_assert}
+
+task read(path: word) -> word {
+    pilot r = fs::read_checked(path)
+    pilot mut text = ""
+    check result r {
+        ok(t) -> { text = t }
+        err(e) -> { say "cannot read " + path }
+    }
+    give back text
+}
+
+task main() {
+    -- host calls stop the VM and resume with the host's answer
+    fks_reset()
+    fks_host_task("ide", "confirm", 1)
+    test_assert("plugin loads", fks_load("plugin.fks", read("tests/api/plugin.fks")))
+    test_assert("top level runs", fks_run() == 0)
+    fks_push_word("a.fk")
+    fks_push_int(12)
+    pilot mut st = fks_call("on_open", 2)
+    test_assert("host call stops the VM", st == 1)
+    test_assert("host name", fks_host_name() == "ide::confirm")
+    test_assert("host args", fks_arg_count() == 1 and fks_arg_word(0) == "open a.fk?")
+    fks_return_bool(true)
+    st = fks_resume()
+    test_assert("resume finishes", st == 0)
+    test_assert("result word", fks_result_word() == "opened a.fk with 12 lines")
+    fks_push_word("b.fk")
+    fks_push_int(1)
+    st = fks_call("on_open", 2)
+    fks_return_bool(false)
+    st = fks_resume()
+    test_assert("second answer", fks_result_word() == "refused")
+
+    -- json across the boundary
+    test_assert("push json", fks_push_json("[1, 2, 3.5]"))
+    st = fks_call("total", 1)
+    test_assert("json args", st == 0 and fks_result_json() == "6.5")
+    test_assert("set global json", fks_set_global_json("config", "\{\"depth\": 3\}"))
+    test_assert("global json", fks_global_json("config") == "\{\"depth\":3\}")
+
+    -- budgets
+    fks_set_budget(100000, 0, 0)
+    st = fks_call("spin", 0)
+    test_assert("step budget curses", st == 2 and fks_error().starts_with("Out of steps"))
+    fks_set_budget(0, 0, 0)
+
+    -- capabilities
+    st = fks_call("peek", 0)
+    test_assert("fs is sealed by default", st == 2 and fks_error() == "This door is sealed. The host did not grant fs.")
+    fks_grant("fs")
+    st = fks_call("peek", 0)
+    test_assert("granted fs works", st == 0)
+
+    -- modules from files
+    fks_reset()
+    fks_capture_output(true)
+    fks_set_module_root("tests/modules")
+    test_assert("main loads", fks_load("main.fks", read("tests/modules/main.fks")))
+    st = fks_run()
+    if st != 0 { say "module error: " + fks_error() }
+    test_assert("modules run", st == 0)
+    pilot want = "helpers loaded\nhello Yuuko\nhello Marimo\n[hello Sumika]\n3\nBadge \{ rank: \"captain\" \}\n"
+    if fks_output() != want { say fks_output() }
+    test_assert("module output", fks_output() == want)
+
+    -- modules from the host
+    fks_reset()
+    fks_capture_output(true)
+    fks_host_modules(true)
+    test_assert("host-module script loads", fks_load("m.fks", "use self::extra\nsay extra::twice(21)\n"))
+    st = fks_run()
+    test_assert("use asks the host", st == 1 and fks_host_name() == "use::extra")
+    fks_return_word("task twice(n) => n * 2\n")
+    st = fks_resume()
+    if st != 0 { say "host module error: " + fks_error() }
+    test_assert("host module runs", st == 0 and fks_output() == "42\n")
+
+    -- gc gives memory back
+    fks_reset()
+    fks_capture_output(true)
+    fks_load("churn.fks", "for each i in 0..50000 \{ pilot junk = [i, i, i, i] \}\n")
+    fks_run()
+    fks_collect()
+    test_assert("heap shrinks after a collection", fks_heap_cells() < 100000)
+}
