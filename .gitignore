@@ -1,3 +1,4 @@
 .freak/
 hangar.lock
 /build/
+cli/src/main

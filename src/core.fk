@@ -1229,7 +1229,8 @@ task is_reserved(w: word) -> bool {
 -- ── emitting ─────────────────────────────────────────────────────────────
 task emit(op: int) -> void {
     cd.push(op)
-    cd_line.push(tline())
+    -- the line of the last token read: an op is emitted after its operands
+    if cp > 0 and cp - 1 < ck_line.length() { cd_line.push(ck_line[cp - 1]) } else { cd_line.push(tline()) }
     cd_file.push(c_file)
 }
 task emit1(op: int, a: int) -> void {

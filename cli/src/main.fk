@@ -1,0 +1,233 @@
+-- fks: the FreakScript command line.
+--   fks                      the REPL
+--   fks script.fks [args]    runs a script (works as a #! interpreter)
+--   fks run script.fks       the same
+--   fks check script.fks     compiles only
+--   fks -e "say 1 + 1"       runs a snippet
+--   fks version | help
+use freakscript::{fks_reset, fks_load, fks_run, fks_error, fks_error_line, fks_error_file, fks_grant_all, fks_set_module_root, fks_add_arg, fks_result_type, fks_result_int, fks_flush, fks_warning_count, fks_warning, fks_clear_warnings}
+
+fixed pilot FKS_VERSION = "0.1.0"
+
+-- the cast reacts to curses (FREAKSCRIPT_PLAIN=1 silences them)
+task cast_line() -> word {
+    pilot lines = [
+        "\"I mustn't run away. I mustn't run away.\" -- Shinji Ikari",
+        "\"It was always going to end this way.\"",
+        "\"Even if I die, I can be replaced.\" -- Rei Ayanami",
+        "\"How many times must I tell you? This is reality.\"",
+        "\"A lesson without pain is meaningless.\" -- Edward Elric",
+        "\"Believe in the me that believes in you!\" -- Kamina",
+        "\"El. Psy. Kongroo.\" -- Okabe Rintarou",
+        "\"People die if they are killed.\" -- Shirou Emiya"
+    ]
+    pilot k = time::now_ms() % lines.length()
+    give back lines[k]
+}
+
+task plain() -> bool { give back process::env("FREAKSCRIPT_PLAIN") != "" }
+
+task read_file(path: word) -> word {
+    pilot r = fs::read_checked(path)
+    pilot mut text = ""
+    pilot mut why = ""
+    check result r {
+        ok(t) -> { text = t }
+        err(e) -> { why = e }
+    }
+    if why != "" {
+        say_err("fks: can't read " + path + ": " + why)
+        process::exit(2)
+    }
+    give back text
+}
+
+task dir_of(path: word) -> word {
+    pilot mut k = path.byte_length() - 1
+    repeat while k >= 0 {
+        pilot c = path.byte_at(k)
+        if c == 47 or c == 92 {
+            if k == 0 { give back "/" }
+            give back path.substring(0, k)
+        }
+        k -= 1
+    }
+    give back "."
+}
+
+task source_line(source: word, line: int) -> word {
+    pilot lines = source.split("\n")
+    if line < 1 or line > lines.length() { give back "" }
+    pilot l: word = lines[line - 1]
+    give back l.replace("\r", "")
+}
+
+-- prints a curse or load error in the bible's format (§17)
+task report(kind: word, source: word) -> void {
+    fks_flush()
+    say_err(kind + ": " + fks_error())
+    pilot line = fks_error_line()
+    if line > 0 {
+        say_err(" --> " + fks_error_file() + ":" + line.to_word())
+        pilot text = source_line(source, line)
+        if text != "" {
+            pilot num_w = line.to_word()
+            pilot pad = " ".repeated(num_w.byte_length())
+            say_err(pad + " |")
+            say_err(num_w + " | " + text)
+            say_err(pad + " |")
+        }
+    }
+    if not plain() { say_err(cast_line()) }
+}
+
+task show_warnings() -> void {
+    for each k in 0..fks_warning_count() { say_err("warning: " + fks_warning(k)) }
+    fks_clear_warnings()
+}
+
+-- loads and runs a whole script; returns the exit code
+task run_source(name: word, source: word, root: word) -> int {
+    fks_reset()
+    fks_grant_all()
+    fks_set_module_root(root)
+    if not fks_load(name, source) {
+        show_warnings()
+        report("load error", source)
+        give back 1
+    }
+    show_warnings()
+    pilot st = fks_run()
+    fks_flush()
+    if st == 2 {
+        report("cursed", source)
+        give back 1
+    }
+    if st != 0 {
+        say_err("fks: " + fks_error())
+        give back 1
+    }
+    if fks_result_type() == "int" { give back fks_result_int() }
+    give back 0
+}
+
+task check_source(name: word, source: word) -> int {
+    fks_reset()
+    if not fks_load(name, source) {
+        report("load error", source)
+        give back 1
+    }
+    show_warnings()
+    say name + ": ok"
+    give back 0
+}
+
+task usage() -> void {
+    say "fks " + FKS_VERSION + " -- FreakScript, FREAK's scripting sibling"
+    say ""
+    say "  fks                      start the REPL"
+    say "  fks script.fks [args]    run a script (also as a #! line)"
+    say "  fks run script.fks       the same"
+    say "  fks check script.fks     compile only"
+    say "  fks -e \"say 1 + 1\"       run a snippet"
+    say "  fks version              print the version"
+    say ""
+    say "FREAKSCRIPT_PLAIN=1 turns off the cast lines under errors."
+}
+
+-- ── the REPL ─────────────────────────────────────────────────────────────
+-- Every input runs in the same VM, so bindings and tasks carry over. An
+-- expression's value is printed (unless it is nobody).
+task needs_more(why: word) -> bool {
+    give back why.contains("never ends") or why.contains("the end of the file") or why.contains("never closed")
+}
+
+task repl() -> void {
+    say "FreakScript " + FKS_VERSION + " REPL. :q quits. Every line runs in one world line."
+    fks_reset()
+    fks_grant_all()
+    fks_set_module_root(".")
+    fks_load("<repl>", "task __repl_show(v) \{\n    if v != nobody \{ say v \}\n\}\n")
+    fks_run()
+    pilot mut blanks = 0
+    pilot mut n = 0
+    repeat while true {
+        pilot mut line = ask("fks> ")
+        if line.trim() == "" {
+            blanks += 1
+            -- ask gives "" at the end of input: a run of them means EOF
+            if blanks > 20 { break }
+            continue
+        }
+        blanks = 0
+        if line.trim() == ":q" or line.trim() == ":quit" { break }
+        n += 1
+        pilot name = "<repl " + n.to_word() + ">"
+        -- first as an expression to print, then as statements
+        pilot mut source = line
+        pilot mut loaded = fks_load(name, "__repl_show((" + line + "\n))\n")
+        if not loaded {
+            loaded = fks_load(name, source)
+            repeat while not loaded and needs_more(fks_error()) {
+                pilot more = ask("...> ")
+                if more == "" {
+                    blanks += 1
+                    if blanks > 20 { break }
+                }
+                source = source + "\n" + more
+                loaded = fks_load(name, source)
+            }
+        }
+        show_warnings()
+        if not loaded {
+            report("load error", source)
+            continue
+        }
+        pilot st = fks_run()
+        fks_flush()
+        if st == 2 { report("cursed", source) }
+    }
+}
+
+task main() {
+    pilot argc = process::args_count()
+    if argc < 2 {
+        repl()
+        give back
+    }
+    pilot first = process::arg(1)
+    if first == "version" or first == "--version" or first == "-V" {
+        say "fks " + FKS_VERSION
+        give back
+    }
+    if first == "help" or first == "--help" or first == "-h" {
+        usage()
+        give back
+    }
+    if first == "-e" {
+        if argc < 3 {
+            say_err("fks: -e needs some code")
+            process::exit(2)
+        }
+        for each i in 3..argc { fks_add_arg(process::arg(i)) }
+        process::exit(run_source("<-e>", process::arg(2), "."))
+    }
+    if first == "check" {
+        if argc < 3 {
+            say_err("fks: check needs a file")
+            process::exit(2)
+        }
+        pilot path = process::arg(2)
+        process::exit(check_source(path, read_file(path)))
+    }
+    pilot mut at = 1
+    if first == "run" { at = 2 }
+    if at >= argc {
+        say_err("fks: run needs a file")
+        process::exit(2)
+    }
+    pilot path = process::arg(at)
+    for each i in at + 1..argc { fks_add_arg(process::arg(i)) }
+    pilot code = run_source(path, read_file(path), dir_of(path))
+    if code != 0 { process::exit(code) }
+}

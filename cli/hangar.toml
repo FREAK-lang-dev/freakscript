@@ -1,0 +1,9 @@
+[project]
+name = "fks"
+version = "0.1.0"
+kind = "app"
+entry = "src/main.fk"
+description = "The FreakScript command line: run scripts, check them, or talk to the REPL."
+
+[dependencies]
+freakscript = { path = ".." }
