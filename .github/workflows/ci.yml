@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # FreakScript v0.1 is written in FREAK 0.16.1 (V3.5). Bump together with
+  # the bible's "written in" note when the implementation moves releases.
+  FREAK_VERSION: "0.16.1"
+  FREAK_PLAIN: "1"
+
+jobs:
+  test:
+    name: freak test + fks CLI (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install FREAK ${{ env.FREAK_VERSION }}
+        run: |
+          set -eu
+          base="https://github.com/FREAK-lang-dev/Freak-lang/releases/download/v${FREAK_VERSION}"
+          mkdir -p "$RUNNER_TEMP/freak"
+          cd "$RUNNER_TEMP/freak"
+          curl -fsSLO "$base/freak-linux-x64.tar.gz"
+          curl -fsSLO "$base/SHA256SUMS"
+          grep ' freak-linux-x64.tar.gz$' SHA256SUMS | sha256sum -c -
+          tar xzf freak-linux-x64.tar.gz
+          echo "$RUNNER_TEMP/freak/freak/bin" >> "$GITHUB_PATH"
+
+      - name: Prelude is in sync with src/prelude.fks
+        run: |
+          python3 tools/gen_prelude.py
+          git diff --exit-code -- src/core.fk
+
+      - name: freak test (script corpus + embedding API)
+        run: freak test
+
+      - name: Build the fks CLI
+        working-directory: cli
+        run: freak build
+
+      - name: CLI smoke
+        run: |
+          set -eu
+          out=$(cli/src/main -e 'say "hai from fks"')
+          test "$out" = "hai from fks"
+
+      - name: Common core matches FREAK (bible section 12)
+        run: sh tests/common_check.sh "$PWD/cli/src/main"

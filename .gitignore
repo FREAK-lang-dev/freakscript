@@ -2,3 +2,4 @@
 hangar.lock
 /build/
 cli/src/main
+*.ib.o
