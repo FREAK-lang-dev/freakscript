@@ -1,0 +1,23 @@
+-- FREAK common core: arithmetic, words, bitwise ops.
+task gcd(a: int, b: int) -> int {
+    if b == 0 { give back a }
+    give back gcd(b, a % b)
+}
+
+task main() {
+    say gcd(84, 36)
+    say 7 / 2
+    say -7 % 3
+    say 10 & 6
+    say 10 | 6
+    say 1 << 4
+    pilot w = "  pilot  "
+    say w.trim()
+    say "kashgar".contains("gar")
+    say "kashgar".starts_with("ka")
+    say "a-b-c".replace("-", "+")
+    pilot x: num = 2.5
+    say x * 2.0
+    pilot ok_ = 3 > 2 and not (1 > 2)
+    say ok_
+}

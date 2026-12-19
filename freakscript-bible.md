@@ -21,8 +21,8 @@ language's destination, not v0.1; everything else is what v0.1 ships.
 - **Embeddable.** The whole implementation is a FREAK package. Any FREAK
   program (Sortie, akuma, a game) can run FreakScript, hand it host tasks,
   and call its tasks back. That is the main reason it exists.
-- **Scriptable from the shell.** `freakscript run file.fks`, a REPL, and
-  `#!/usr/bin/env freakscript` scripts. No build step.
+- **Scriptable from the shell.** `fks file.fks`, a REPL, and
+  `#!/usr/bin/env fks` scripts. No build step.
 - **🔜 In the browser.** The same VM, compiled to wasm32 by FREAK V4.
 
 What it is not: a FREAK compiler, a FREAK subset with a different compiler,
@@ -48,7 +48,7 @@ same thing in both.
 | §12 FREAK common core | ✅ corpus-tested |
 | §13 Standard library | ✅ subset |
 | §14 Embedding API | ✅ |
-| §15 Gradual typing | ✅ runtime checks; `freakscript check --strict` 🔜 |
+| §15 Gradual typing | ✅ runtime checks; `fks check --strict` 🔜 |
 | §16 Async | 🔜 |
 | §17 Error voice cast | ✅ |
 | §18 Implementation notes | informative |
@@ -59,8 +59,10 @@ same thing in both.
 
 - Source files are UTF-8 and end in **`.fks`**. A first line that starts with
   `#!` is ignored.
-- `freakscript run file.fks [args...]` runs a file. `freakscript` with no
-  arguments, or `freakscript repl`, starts the REPL. `fks` is the short alias.
+- `fks file.fks [args...]` (or `fks run file.fks`) runs a file, `fks check
+  file.fks` only compiles it, `fks -e "code"` runs a snippet, and `fks` with
+  no arguments starts the REPL. Install it as `freakscript` too if you like
+  the long name.
 - **Program shape.** Top-level statements run in source order. Declarations
   (`task`, `shape`, `variant`, `doctrine`, `impl`) are hoisted: a top-level
   statement may call a task declared further down. After the last top-level
@@ -73,7 +75,7 @@ same thing in both.
   curse with its file, line and a cast line (§17), and exits with code 1.
 
 ```
-#!/usr/bin/env freakscript
+#!/usr/bin/env fks
 say "Yo, pilot."
 ```
 
@@ -154,7 +156,7 @@ Every value has one of these types:
 ### 3.1 Printing
 
 `say v` prints `v` followed by a newline. Words print raw. `int` prints in
-decimal. `num` prints with FREAK's formatting (up to 6 significant digits,
+decimal. `num` prints with FREAK's formatting (up to 10 significant digits,
 `3.0` prints `3`). Lists print `[1, 2, 3]`, maps `{"k": 1}`, tuples `(1, 2)`,
 `some(1)`, `ok(1)`, `err("x")`, `nobody`, shapes `Point { x: 1, y: 2 }`,
 variants `Contact::Laser` / `Contact::Fort { armor: 3 }`, tasks
@@ -460,7 +462,7 @@ annotation). A curse unwinds the whole script; there is no `try`/`catch`.
 | `deus_ex_machina "monologue" { }` | runs the block. A monologue under 20 words fails to load: `A miracle needs at least 20 words of setup.` More than 3 miracles in one file warns, more than 10 fails to load |
 | `eventually { }` | runs when the enclosing block exits (normally, or by `give back`, `break`, `continue`), last registered first. `eventually if cond { }` checks `cond` at exit |
 | `isekai { } bringing back { a, b }` | runs the block in a fresh scope; only the listed bindings come back out |
-| `knowing this will hurt, f()` / `sadly f()` / `for science, f()` | plain calls (prefixes are recorded for `freakscript audit`, 🔜) |
+| `knowing this will hurt, f()` / `sadly f()` / `for science, f()` | plain calls (prefixes are recorded for `fks audit`, 🔜) |
 | annotations `@protagonist`, `@nakige`, ... | accepted and ignored |
 | `PLUS ULTRA x` | 🔜 |
 | `prob[0.3] chance { }` | runs the block with probability 0.3 |
@@ -505,8 +507,11 @@ A FREAK program that uses only the following means the same thing in FREAK
   lists, `training arc`, `break`, `continue`;
 - `List` literals, indexing, `push`, `pop`, `length`; `Map` literals,
   indexing, `has`/`get`;
-- `shape` with literals, field access and `impl` methods; `maybe`/`result`
-  with `some`/`nobody`/`ok`/`err`, `?`, `or else`, `check`.
+- `shape` with literals, field access and `impl` methods.
+
+With FREAK V4 the core grows to `maybe`/`result` values (`some`, `nobody`,
+`ok`, `err`, `?`, `or else`, `check`): FREAK 0.16 (V3.5) can't return a
+`maybe` from a user task yet, so the 0.16 corpus leaves them out.
 
 Differences outside the core, on purpose: lists, maps and shapes are
 references in FreakScript and values in FREAK; FreakScript has no borrow
@@ -514,8 +519,8 @@ checker, `lend`, lifetimes, pointers, `trust me`, `extern [C]`, sized
 integers (`tiny`, `uint`, `float32`, `big`) or compile-time layout.
 `word.length()` counts characters in FreakScript and in V4, bytes in V3.5.
 
-The `tests/common/` corpus runs under both FreakScript and `freak run`, and
-the outputs must match.
+The `tests/common/` corpus is built with FREAK and run with `fks`, and the
+outputs must match (`tests/common_check.sh path/to/fks`).
 
 ---
 
@@ -673,7 +678,7 @@ When a script runs `use self::x`, a host that called
   `result`, tuple `( )`, shape and variant names, `void` (only `nobody`),
   `any` (anything). `num` accepts an `int` and converts it. Generic
   arguments (`List<int>`) are not checked in v0.1.
-- 🔜 `freakscript check --strict` will check annotations statically and
+- 🔜 `fks check --strict` will check annotations statically and
   require them on every task signature.
 
 ---

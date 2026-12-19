@@ -1,0 +1,57 @@
+-- FREAK common core: runs the same under `freak run` and `fks`.
+shape Eishi {
+    name: word,
+    power: int
+}
+
+impl Eishi {
+    task stronger(self, by: int) -> Eishi {
+        give back Eishi { name: self.name, power: self.power + by }
+    }
+}
+
+task rank(power: int) -> word {
+    if power >= 9000 { give back "ace" }
+    if power >= 5000 { give back "veteran" }
+    give back "rookie"
+}
+
+task find_pilot(names: List<word>, want: word) -> int {
+    pilot mut i = 0
+    for each n in names {
+        if n == want { give back i }
+        i += 1
+    }
+    give back 0 - 1
+}
+
+task main() {
+    pilot takeru = Eishi { name: "Takeru", power: 4000 }
+    pilot boosted = takeru.stronger(5500)
+    pilot r = rank(boosted.power)
+    say "{r}"
+    pilot mut names: List<word> = ["Meiya", "Sumika", "Takeru"]
+    names.push("Kasumi")
+    say names.length()
+    say find_pilot(names, "Takeru")
+    pilot mut total = 0
+    repeat 4 times with k {
+        total += k * k
+    }
+    say total
+    pilot mut power = 0
+    training arc until power >= 9000 max 100 sessions {
+        power += 1500
+    }
+    say power
+    pilot label = "BETA".to_lower()
+    say label
+    when total {
+        14 -> say "fourteen"
+        _ -> say "other"
+    }
+    for each i in 0..3 {
+        if i == 1 { continue }
+        say i
+    }
+}
