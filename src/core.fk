@@ -360,12 +360,16 @@ pilot mut rt = 0
 pilot mut ri = 0
 pilot mut rf: num = 0.0
 
+-- the most a frame can push, and the sp up to which there is room for it
+pilot mut stack_need = 256
+pilot mut stack_safe = 0
 task stack_room(n: int) -> void {
     repeat while vs_t.length() < sp + n + 16 {
         vs_t.push(0)
         vs_i.push(0)
         vs_f.push(0.0)
     }
+    stack_safe = vs_t.length() - stack_need - 16
 }
 
 task push_v(t: int, i: int, f: num) -> void {
@@ -844,7 +848,13 @@ task const_add(t: int, i: int, f: num) -> int {
     k_t.push(t)
     k_i.push(i)
     k_f.push(f)
-    give back k_t.length() - 1
+    pilot k = k_t.length() - 1
+    if CONST0 + k < STACK0 {
+        vs_t[CONST0 + k] = t
+        vs_i[CONST0 + k] = i
+        vs_f[CONST0 + k] = f
+    }
+    give back k
 }
 
 -- ── protos (compiled task bodies) ────────────────────────────────────────
@@ -1287,6 +1297,7 @@ task add_local(name: int) -> int {
     lc_slot.push(slot)
     lc_tsave.push(c_temp)
     c_temp = 0
+    fz_marks.push(cd.length())
     give back slot
 }
 
@@ -3959,6 +3970,7 @@ task push_frame(clo: int, base: int, ret: int, kind: int, entry: int) -> bool {
     fr_host[fp] = kind
     fbase = base
     pc = entry
+    if sp > stack_safe { stack_room(stack_need + 1024) }
     give back true
 }
 
@@ -4855,6 +4867,593 @@ task do_return() -> void {
     after_return(kind)
 }
 
+-- one plain instruction; pc is already past its opcode
+task run_plain(op: int) -> void {
+    when op {
+        1 -> {
+            pilot k = cd[pc]
+            pc += 1
+            push_v(k_t[k], k_i[k], k_f[k])
+        }
+        2 -> { push_v(T_NOBODY, 0, 0.0) }
+        3 -> { push_v(T_BOOL, 1, 0.0) }
+        4 -> { push_v(T_BOOL, 0, 0.0) }
+        5 -> { sp -= 1 }
+        6 -> { push_v(vs_t[sp - 1], vs_i[sp - 1], vs_f[sp - 1]) }
+        7 -> {
+            pilot a = sp - 1
+            pilot b = sp - 2
+            pilot t = vs_t[a]
+            pilot i = vs_i[a]
+            pilot f = vs_f[a]
+            vs_t[a] = vs_t[b]
+            vs_i[a] = vs_i[b]
+            vs_f[a] = vs_f[b]
+            vs_t[b] = t
+            vs_i[b] = i
+            vs_f[b] = f
+        }
+        8 -> {
+            pilot q = fbase + cd[pc]
+            pc += 1
+            push_v(vs_t[q], vs_i[q], vs_f[q])
+        }
+        9 -> {
+            pilot q = fbase + cd[pc]
+            pc += 1
+            sp -= 1
+            vs_t[q] = vs_t[sp]
+            vs_i[q] = vs_i[sp]
+            vs_f[q] = vs_f[sp]
+        }
+        10 -> {
+            pilot g = cd[pc]
+            pc += 1
+            if vs_t[g + 1] == T_UNDEF {
+                curse("Nobody named {nm_text[gl_name[g]]} exists. Not in this world line.")
+            } else {
+                push_v(vs_t[g + 1], vs_i[g + 1], vs_f[g + 1])
+            }
+        }
+        11 -> {
+            pilot g = cd[pc]
+            pc += 1
+            sp -= 1
+            global_set(g, vs_t[sp], vs_i[sp], vs_f[sp])
+        }
+        12 -> {
+            pilot u = ar_i[ob_start[fr_clo[fp]] + cd[pc]]
+            pc += 1
+            if ob_c[u] == 1 {
+                pilot q = ob_b[u]
+                push_v(vs_t[q], vs_i[q], vs_f[q])
+            } else {
+                pilot q = ob_start[u]
+                push_v(ar_t[q], ar_i[q], ar_f[q])
+            }
+        }
+        13 -> {
+            pilot u = ar_i[ob_start[fr_clo[fp]] + cd[pc]]
+            pc += 1
+            sp -= 1
+            if ob_c[u] == 1 {
+                pilot q = ob_b[u]
+                vs_t[q] = vs_t[sp]
+                vs_i[q] = vs_i[sp]
+                vs_f[q] = vs_f[sp]
+            } else {
+                slot_set(ob_start[u], vs_t[sp], vs_i[sp], vs_f[sp])
+            }
+        }
+        14 -> {
+            close_upvalues(fbase + cd[pc])
+            pc += 1
+        }
+        15 -> {
+            sp -= cd[pc]
+            pc += 1
+        }
+        16 -> {
+            pilot n = cd[pc]
+            pc += 1
+            pilot top = sp - 1
+            pilot to = sp - 1 - n
+            vs_t[to] = vs_t[top]
+            vs_i[to] = vs_i[top]
+            vs_f[to] = vs_f[top]
+            sp -= n
+        }
+        17 -> { pc = cd[pc] }
+        18 -> {
+            pilot a = sp - 1
+            if need_bool(a, "a condition") {
+                sp -= 1
+                if vs_i[a] == 0 { pc = cd[pc] } else { pc += 1 }
+            }
+        }
+        19 -> {
+            -- and
+            pilot a = sp - 1
+            if need_bool(a, "and") {
+                if vs_i[a] == 0 {
+                    pc = cd[pc]
+                } else {
+                    sp -= 1
+                    pc += 1
+                }
+            }
+        }
+        20 -> {
+            -- or
+            pilot a = sp - 1
+            if need_bool(a, "or") {
+                if vs_i[a] == 1 {
+                    pc = cd[pc]
+                } else {
+                    sp -= 1
+                    pc += 1
+                }
+            }
+        }
+        21 -> {
+            pilot n = cd[pc]
+            pc += 1
+            call_value(sp - n - 1, n)
+        }
+        22 -> {
+            pilot name = cd[pc]
+            pilot n = cd[pc + 1]
+            pc += 2
+            invoke_at(sp - n - 1, name, n, FR_NORMAL)
+        }
+        23 -> { do_return() }
+        24 -> { make_closure() }
+        25 -> { binary(op) }
+        26 -> { binary(op) }
+        27 -> { binary(op) }
+        28 -> { binary(op) }
+        29 -> { binary(op) }
+        30 -> { binary(op) }
+        39 -> { binary(op) }
+        40 -> { binary(op) }
+        41 -> { binary(op) }
+        42 -> { binary(op) }
+        43 -> { binary(op) }
+        31 -> {
+            pilot a = sp - 1
+            pilot t = vs_t[a]
+            if t == T_INT {
+                if vs_i[a] == INT_MIN {
+                    curse("integer overflow in -({vs_i[a]})")
+                } else {
+                    vs_i[a] = 0 - vs_i[a]
+                }
+            } else if t == T_NUM {
+                vs_f[a] = 0.0 - vs_f[a]
+            } else if (t == T_INST or t == T_VAR) and find_method(t, vs_i[a], name_id("neg")) and mf_t == T_FUNC {
+                call_func(mf_i, 1, a, FR_NORMAL)
+            } else {
+                pilot tn = type_name(t, vs_i[a])
+                curse("can't negate a {tn}")
+            }
+        }
+        32 -> {
+            pilot a = sp - 1
+            if need_bool(a, "not") { set_top_bool(vs_i[a] == 0) }
+        }
+        33 -> { equal_op(false) }
+        34 -> { equal_op(true) }
+        35 -> { compare_op(op) }
+        36 -> { compare_op(op) }
+        37 -> { compare_op(op) }
+        38 -> { compare_op(op) }
+        44 -> {
+            pilot a = sp - 1
+            if vs_t[a] != T_INT {
+                curse("~ works on ints only")
+            } else {
+                vs_i[a] = 0 - vs_i[a] - 1
+            }
+        }
+        45 -> {
+            pilot n = cd[pc]
+            pc += 1
+            pilot id = list_from_stack(n)
+            sp -= n
+            push_v(T_LIST, id, 0.0)
+        }
+        46 -> {
+            pilot n = cd[pc]
+            pc += 1
+            pilot id = map_new(n)
+            pilot s0 = sp - n * 2
+            pilot mut good = true
+            for each k in 0..n {
+                pilot kq = s0 + k * 2
+                if not key_ok(vs_t[kq]) {
+                    curse("map keys are words, ints or bools")
+                    good = false
+                    break
+                }
+                map_set(id, vs_t[kq], vs_i[kq], vs_f[kq], vs_t[kq + 1], vs_i[kq + 1], vs_f[kq + 1])
+            }
+            if good {
+                sp = s0
+                push_v(T_MAP, id, 0.0)
+            }
+        }
+        47 -> {
+            pilot n = cd[pc]
+            pc += 1
+            pilot id = tuple_new(n)
+            pilot s = ob_start[id]
+            for each k in 0..n {
+                pilot q = sp - n + k
+                slot_set(s + k, vs_t[q], vs_i[q], vs_f[q])
+            }
+            sp -= n
+            push_v(T_TUPLE, id, 0.0)
+        }
+        48 -> { index_op() }
+        49 -> { set_index_op() }
+        50 -> {
+            pilot name = cd[pc]
+            pc += 1
+            get_field_op(name)
+        }
+        51 -> {
+            pilot name = cd[pc]
+            pc += 1
+            set_field_op(name)
+        }
+        52 -> {
+            sp -= 1
+            emit_line(show(vs_t[sp], vs_i[sp], vs_f[sp], false))
+        }
+        53 -> {
+            pilot mut tag = T_SOME
+            if op == OP_MAKE_OK { tag = T_OK }
+            if op == OP_MAKE_ERR { tag = T_ERR }
+            pilot a = sp - 1
+            pilot b = box_new(tag, vs_t[a], vs_i[a], vs_f[a])
+            vs_t[a] = tag
+            vs_i[a] = b
+            vs_f[a] = 0.0
+        }
+        54 -> {
+            pilot mut tag = T_SOME
+            if op == OP_MAKE_OK { tag = T_OK }
+            if op == OP_MAKE_ERR { tag = T_ERR }
+            pilot a = sp - 1
+            pilot b = box_new(tag, vs_t[a], vs_i[a], vs_f[a])
+            vs_t[a] = tag
+            vs_i[a] = b
+            vs_f[a] = 0.0
+        }
+        55 -> {
+            pilot mut tag = T_SOME
+            if op == OP_MAKE_OK { tag = T_OK }
+            if op == OP_MAKE_ERR { tag = T_ERR }
+            pilot a = sp - 1
+            pilot b = box_new(tag, vs_t[a], vs_i[a], vs_f[a])
+            vs_t[a] = tag
+            vs_i[a] = b
+            vs_f[a] = 0.0
+        }
+        56 -> {
+            -- expr? : unwrap and skip the return path, or fall into it
+            pilot a = sp - 1
+            pilot t = vs_t[a]
+            if t == T_SOME or t == T_OK {
+                pilot q = ob_start[vs_i[a]]
+                vs_t[a] = ar_t[q]
+                vs_i[a] = ar_i[q]
+                vs_f[a] = ar_f[q]
+                pc = cd[pc]
+            } else if t == T_NOBODY or t == T_ERR {
+                pc += 1
+            } else {
+                pilot tn = type_name(t, vs_i[a])
+                curse("? needs a maybe or a result, got {tn}")
+            }
+        }
+        57 -> {
+            -- a or else b
+            pilot a = sp - 1
+            pilot t = vs_t[a]
+            if t == T_SOME or t == T_OK {
+                pilot q = ob_start[vs_i[a]]
+                vs_t[a] = ar_t[q]
+                vs_i[a] = ar_i[q]
+                vs_f[a] = ar_f[q]
+                pc = cd[pc]
+            } else if t == T_NOBODY or t == T_ERR {
+                sp -= 1
+                pc += 1
+            } else {
+                pc = cd[pc]
+            }
+        }
+        58 -> {
+            pilot ty = cd[pc]
+            pilot n = cd[pc + 1]
+            pc += 2
+            new_inst_op(ty, n, pc)
+            pc += n
+        }
+        59 -> {
+            pilot incl = cd[pc]
+            pc += 1
+            pilot a = sp - 2
+            pilot b = sp - 1
+            if vs_t[a] != T_INT or vs_t[b] != T_INT {
+                curse("a range needs two ints")
+            } else {
+                pilot id = ob_new(T_RANGE, 0)
+                ob_a[id] = vs_i[a]
+                ob_b[id] = vs_i[b]
+                ob_c[id] = incl
+                sp -= 2
+                push_v(T_RANGE, id, 0.0)
+            }
+        }
+        60 -> {
+            pilot a = sp - 1
+            if not iterable(vs_t[a]) {
+                pilot tn = type_name(vs_t[a], vs_i[a])
+                curse("a {tn} can't be looped over")
+            }
+        }
+        61 -> {
+            pilot base = fbase
+            pilot it = base + cd[pc]
+            pilot idx = base + cd[pc + 1]
+            if iter_next(it, idx) { pc += 3 } else { pc = cd[pc + 2] }
+        }
+        62 -> {
+            pilot n = cd[pc]
+            pc += 1
+            unpack_op(n)
+        }
+        63 -> {
+            pilot a = sp - 2
+            pilot b = sp - 1
+            pilot r = values_equal(vs_t[a], vs_i[a], vs_f[a], vs_t[b], vs_i[b], vs_f[b], 0)
+            sp -= 1
+            set_top_bool(r)
+        }
+        64 -> {
+            pilot incl = cd[pc]
+            pc += 1
+            pilot v = sp - 3
+            pilot lo = sp - 2
+            pilot hi = sp - 1
+            pilot mut r = false
+            if is_number(vs_t[v]) {
+                pilot c1 = values_compare(vs_t[v], vs_i[v], vs_f[v], vs_t[lo], vs_i[lo], vs_f[lo])
+                pilot c2 = values_compare(vs_t[v], vs_i[v], vs_f[v], vs_t[hi], vs_i[hi], vs_f[hi])
+                if not cmp_bad {
+                    if incl == 1 { r = c1 >= 0 and c2 <= 0 } else { r = c1 >= 0 and c2 < 0 }
+                }
+            }
+            sp -= 2
+            set_top_bool(r)
+        }
+        65 -> {
+            pilot tag = cd[pc]
+            pc += 1
+            set_top_bool(vs_t[sp - 1] == tag)
+        }
+        66 -> {
+            pilot target = cd[pc]
+            pc += 1
+            set_top_bool(is_type(vs_t[sp - 1], vs_i[sp - 1], target))
+        }
+        67 -> {
+            pilot seq = cd[pc]
+            pilot count = cd[pc + 1]
+            pc += 2
+            pilot a = sp - 1
+            pilot t = vs_t[a]
+            pilot mut r = false
+            if seq == 1 and t == T_LIST { r = ob_len[vs_i[a]] == count }
+            if seq == 0 and t == T_TUPLE { r = ob_len[vs_i[a]] == count }
+            set_top_bool(r)
+        }
+        68 -> {
+            pilot a = sp - 1
+            pilot q = ob_start[vs_i[a]]
+            vs_t[a] = ar_t[q]
+            vs_i[a] = ar_i[q]
+            vs_f[a] = ar_f[q]
+        }
+        69 -> {
+            pilot k = cd[pc]
+            pc += 1
+            get_elem_op(k)
+        }
+        70 -> {
+            pilot td = cd[pc]
+            pc += 1
+            check_type_op(td)
+        }
+        71 -> {
+            pilot ty = cd[pc]
+            pilot member = cd[pc + 1]
+            pc += 2
+            pilot e = mt_find(ty, member)
+            if e < 0 {
+                curse("{nm_text[ty_name[ty]]} has no member named {nm_text[member]}")
+            } else {
+                push_v(mt_t[e], mt_i[e], 0.0)
+            }
+        }
+        72 -> {
+            pilot ns = cd[pc]
+            pilot member = cd[pc + 1]
+            pc += 2
+            if ns_member(ns, member) { push_v(mf_t, mf_i, mf_f) }
+        }
+        73 -> {
+            sp -= 1
+            curse(show(vs_t[sp], vs_i[sp], vs_f[sp], false))
+        }
+        75 -> {
+            pilot n = cd[pc]
+            pc += 1
+            pilot mut b = ByteBuffer::with_capacity(64)
+            for each k in 0..n {
+                pilot q = sp - n + k
+                show_into(b, vs_t[q], vs_i[q], vs_f[q], false, 0)
+            }
+            pilot w = b.to_word()
+            b.release()
+            sp -= n
+            push_v(T_WORD, str_new(w), 0.0)
+        }
+        79 -> {
+            pilot k = cd[pc]
+            pc += 1
+            warn("warning: " + st_text[k_i[k]])
+        }
+        80 -> {
+            -- the end of a script's top level, or give back at top level
+            if fr_host[fp] == FR_MODULE {
+                do_return()
+            } else {
+                sp -= 1
+                rt = vs_t[sp]
+                ri = vs_i[sp]
+                rf = vs_f[sp]
+                vm_status = FKS_DONE
+            }
+        }
+        84 -> {
+            pilot a = sp - 2
+            pilot b = sp - 1
+            push_v(vs_t[a], vs_i[a], vs_f[a])
+            push_v(vs_t[b], vs_i[b], vs_f[b])
+        }
+        85 -> {
+            pilot base = fbase
+            pilot n = base + cd[pc]
+            pilot cap = base + cd[pc + 1]
+            pc += 2
+            if vs_t[cap] != T_INT {
+                curse("a training arc's max needs an int")
+            } else {
+                vs_i[n] += 1
+                if vs_i[n] > vs_i[cap] { curse("The training arc ended and you are still weak.") }
+            }
+        }
+        86 -> {
+            pilot base = fbase
+            pilot q = base + cd[pc]
+            pilot stp = cd[pc + 1]
+            pilot mut step = 1
+            if stp >= 0 {
+                pilot sq = base + stp
+                if vs_t[sq] != T_INT {
+                    curse("a range step must be an int")
+                } else if vs_i[sq] <= 0 {
+                    curse("a range step must be positive, got {vs_i[sq]}")
+                }
+                step = vs_i[sq]
+            }
+            if vm_status == ST_RUN {
+                if vs_i[q] > INT_MAX - step { pc = cd[pc + 2] } else {
+                    vs_i[q] += step
+                    pc += 3
+                }
+            }
+        }
+        87 -> {
+            pilot base = fbase
+            pilot a = base + cd[pc]
+            pilot b = base + cd[pc + 1]
+            pilot incl = cd[pc + 2]
+            if vs_t[a] != T_INT or vs_t[b] != T_INT {
+                pilot an = type_name(vs_t[a], vs_i[a])
+                pilot bn = type_name(vs_t[b], vs_i[b])
+                curse("this loop needs ints, got {an} and {bn}")
+            } else {
+                pilot mut go = vs_i[a] < vs_i[b]
+                if incl == 1 { go = vs_i[a] <= vs_i[b] }
+                if go { pc += 4 } else { pc = cd[pc + 3] }
+            }
+        }
+        88 -> {
+            -- a top-level ? that would return: stop like a curse
+            sp -= 1
+            pilot t = vs_t[sp]
+            if t == T_ERR {
+                pilot q = ob_start[vs_i[sp]]
+                curse(show(ar_t[q], ar_i[q], ar_f[q], false))
+            } else {
+                curse("? found nobody at the top level")
+            }
+        }
+        89 -> {
+            pilot mi = cd[pc]
+            pc += 1
+            use_module(mi)
+        }
+        _ -> { curse("internal: bad opcode {op} at {pc - 1}") }
+    }
+}
+
+-- ── fused instructions: the paths they fall back to ──────────────────────
+-- pushes operand x of a packed instruction (not 0)
+task push_operand(x: int) -> void {
+    if x >= IMM0 and x < LOCAL0 {
+        push_v(T_INT, x - IMM_ZERO, 0.0)
+        give back
+    }
+    pilot mut q = x
+    if x >= LOCAL0 { q = fbase + x - LOCAL0 }
+    if vs_t[q] == T_UNDEF {
+        curse("Nobody named {nm_text[gl_name[q - 1]]} exists. Not in this world line.")
+        give back
+    }
+    push_v(vs_t[q], vs_i[q], vs_f[q])
+}
+
+-- puts operands a and b on the stack as the plain instruction expects them;
+-- depth is sp before the packed instruction popped anything
+task unfuse(a: int, b: int, depth: int) -> bool {
+    sp = depth
+    if a != 0 { push_operand(a) }
+    if b != 0 and vm_status == ST_RUN { push_operand(b) }
+    give back vm_status == ST_RUN
+}
+
+task slow_binary(op: int, a: int, b: int, depth: int) -> void {
+    if unfuse(a, b, depth) { binary(op) }
+}
+
+-- op is 0 .. 5 for == != < <= > >=
+task slow_compare(op: int, a: int, b: int, depth: int) -> void {
+    if not unfuse(a, b, depth) { give back }
+    if op < 2 { equal_op(op == 1) } else { compare_op(OP_EQ + op) }
+}
+
+-- the loop bounds of a counted for each
+task loop_curse(a: int, b: int) -> void {
+    pilot qa = fbase + a - LOCAL0
+    pilot qb = fbase + b - LOCAL0
+    pilot an = type_name(vs_t[qa], vs_i[qa])
+    pilot bn = type_name(vs_t[qb], vs_i[qb])
+    curse("this loop needs ints, got {an} and {bn}")
+}
+
+-- a[b] = c when the fast path doesn't apply; c is a source operand
+task set_index_slow(a: int, b: int, c: int, depth: int) -> void {
+    if not unfuse(a, b, depth) { give back }
+    if c != 0 { push_operand(c) }
+    if vm_status == ST_RUN { set_index_op() }
+}
+
+-- The VM: packed instructions here, plain ones in run_plain.
 task vm_loop() -> int {
     vm_status = ST_RUN
     repeat while vm_status == ST_RUN {
@@ -4866,538 +5465,482 @@ task vm_loop() -> int {
                 break
             }
         }
-        pilot op = cd[pc]
+        pilot w = cd[pc]
         pc += 1
+        if w < F_FIRST {
+            run_plain(w)
+            continue
+        }
+        pilot op = w & 255
+        if op >= F_JUMP {
+            -- one operand, from bit 8
+            if op == F_JUMP {
+                pc = w >> 8
+                continue
+            }
+            if op == F_CALL {
+                pilot n = w >> 8
+                pilot at = sp - n - 1
+                if vs_t[at] == T_FUNC { call_func(vs_i[at], n, at, FR_NORMAL) } else { call_value(at, n) }
+                continue
+            }
+            pilot q = sp - 1
+            if vs_t[q] == T_BOOL {
+                sp = q
+                if op == F_JUMP_IF_FALSE {
+                    if vs_i[q] == 0 { pc = w >> 8 }
+                } else {
+                    if vs_i[q] != 0 { pc = w >> 8 }
+                }
+            } else {
+                need_bool(q, "a condition")
+            }
+            continue
+        }
+
+        -- the operands: where they live, their tags and their ints
+        pilot a = (w >> 8) & 262143
+        pilot b = (w >> 26) & 262143
+        pilot depth = sp
+        pilot mut qb = b
+        pilot mut tb = T_INT
+        pilot mut xb = b - IMM_ZERO
+        if op < F_GET_FIELD or op == F_SET_FIELD or op >= F_LOOP_LT {
+            if b < IMM0 or b >= LOCAL0 {
+                if b >= LOCAL0 {
+                    qb = fbase + b - LOCAL0
+                } else if b == 0 {
+                    sp -= 1
+                    qb = sp
+                }
+                tb = vs_t[qb]
+                xb = vs_i[qb]
+            }
+        }
+        pilot mut qa = a
+        pilot mut ta = T_INT
+        pilot mut xa = a - IMM_ZERO
+        if a < IMM0 or a >= LOCAL0 {
+            if a >= LOCAL0 {
+                qa = fbase + a - LOCAL0
+            } else if a == 0 {
+                sp -= 1
+                qa = sp
+            }
+            ta = vs_t[qa]
+            xa = vs_i[qa]
+        }
+
+        -- the result, for the instructions that have one: tag -1 = none
+        pilot mut tr = 0 - 1
+        pilot mut xr = 0
+        pilot mut nr = 0.0
         when op {
-            1 -> {
-                pilot k = cd[pc]
-                pc += 1
-                push_v(k_t[k], k_i[k], k_f[k])
+            100 -> {
+                -- F_ADD
+                if ta == T_INT and tb == T_INT {
+                    if (xb >= 0 and xa <= INT_MAX - xb) or (xb < 0 and xa >= INT_MIN - xb) {
+                        tr = T_INT
+                        xr = xa + xb
+                    }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_NUM
+                    nr = vs_f[qa] + vs_f[qb]
+                }
+                if tr < 0 { slow_binary(OP_ADD, a, b, depth) }
             }
-            2 -> { push_v(T_NOBODY, 0, 0.0) }
-            3 -> { push_v(T_BOOL, 1, 0.0) }
-            4 -> { push_v(T_BOOL, 0, 0.0) }
-            5 -> { sp -= 1 }
-            6 -> { push_v(vs_t[sp - 1], vs_i[sp - 1], vs_f[sp - 1]) }
-            7 -> {
-                pilot a = sp - 1
-                pilot b = sp - 2
-                pilot t = vs_t[a]
-                pilot i = vs_i[a]
-                pilot f = vs_f[a]
-                vs_t[a] = vs_t[b]
-                vs_i[a] = vs_i[b]
-                vs_f[a] = vs_f[b]
-                vs_t[b] = t
-                vs_i[b] = i
-                vs_f[b] = f
+            101 -> {
+                -- F_SUB
+                if ta == T_INT and tb == T_INT {
+                    if (xb >= 0 and xa >= INT_MIN + xb) or (xb < 0 and xa <= INT_MAX + xb) {
+                        tr = T_INT
+                        xr = xa - xb
+                    }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_NUM
+                    nr = vs_f[qa] - vs_f[qb]
+                }
+                if tr < 0 { slow_binary(OP_SUB, a, b, depth) }
             }
-            8 -> {
-                pilot q = fbase + cd[pc]
-                pc += 1
-                push_v(vs_t[q], vs_i[q], vs_f[q])
+            102 -> {
+                -- F_MUL: products of 31-bit ints can't overflow
+                if ta == T_INT and tb == T_INT {
+                    if xa < 2147483648 and xa > 0 - 2147483648 and xb < 2147483648 and xb > 0 - 2147483648 {
+                        tr = T_INT
+                        xr = xa * xb
+                    }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_NUM
+                    nr = vs_f[qa] * vs_f[qb]
+                }
+                if tr < 0 { slow_binary(OP_MUL, a, b, depth) }
             }
-            9 -> {
-                pilot q = fbase + cd[pc]
-                pc += 1
-                sp -= 1
-                vs_t[q] = vs_t[sp]
-                vs_i[q] = vs_i[sp]
-                vs_f[q] = vs_f[sp]
+            103 -> {
+                -- F_DIV: a positive divisor can neither trap nor overflow
+                if ta == T_INT and tb == T_INT {
+                    if xb > 0 {
+                        tr = T_INT
+                        xr = xa / xb
+                    }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_NUM
+                    nr = vs_f[qa] / vs_f[qb]
+                }
+                if tr < 0 { slow_binary(OP_DIV, a, b, depth) }
             }
-            10 -> {
-                pilot g = cd[pc]
-                pc += 1
-                if vs_t[g + 1] == T_UNDEF {
-                    curse("Nobody named {nm_text[gl_name[g]]} exists. Not in this world line.")
+            104 -> {
+                -- F_MOD
+                if ta == T_INT and tb == T_INT and xb > 0 {
+                    tr = T_INT
+                    xr = xa % xb
                 } else {
-                    push_v(vs_t[g + 1], vs_i[g + 1], vs_f[g + 1])
+                    slow_binary(OP_MOD, a, b, depth)
                 }
             }
-            11 -> {
-                pilot g = cd[pc]
-                pc += 1
-                sp -= 1
-                global_set(g, vs_t[sp], vs_i[sp], vs_f[sp])
-            }
-            12 -> {
-                pilot u = ar_i[ob_start[fr_clo[fp]] + cd[pc]]
-                pc += 1
-                if ob_c[u] == 1 {
-                    pilot q = ob_b[u]
-                    push_v(vs_t[q], vs_i[q], vs_f[q])
+            105 -> {
+                -- F_CMP: ==
+                if ta == T_INT and tb == T_INT {
+                    tr = T_BOOL
+                    if xa == xb { xr = 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_BOOL
+                    if vs_f[qa] == vs_f[qb] { xr = 1 }
                 } else {
-                    pilot q = ob_start[u]
-                    push_v(ar_t[q], ar_i[q], ar_f[q])
+                    slow_compare(0, a, b, depth)
                 }
             }
-            13 -> {
-                pilot u = ar_i[ob_start[fr_clo[fp]] + cd[pc]]
-                pc += 1
-                sp -= 1
-                if ob_c[u] == 1 {
-                    pilot q = ob_b[u]
-                    vs_t[q] = vs_t[sp]
-                    vs_i[q] = vs_i[sp]
-                    vs_f[q] = vs_f[sp]
+            106 -> {
+                -- F_CMP: !=
+                if ta == T_INT and tb == T_INT {
+                    tr = T_BOOL
+                    if xa != xb { xr = 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_BOOL
+                    if vs_f[qa] != vs_f[qb] { xr = 1 }
                 } else {
-                    slot_set(ob_start[u], vs_t[sp], vs_i[sp], vs_f[sp])
+                    slow_compare(1, a, b, depth)
                 }
             }
-            14 -> {
-                close_upvalues(fbase + cd[pc])
-                pc += 1
-            }
-            15 -> {
-                sp -= cd[pc]
-                pc += 1
-            }
-            16 -> {
-                pilot n = cd[pc]
-                pc += 1
-                pilot top = sp - 1
-                pilot to = sp - 1 - n
-                vs_t[to] = vs_t[top]
-                vs_i[to] = vs_i[top]
-                vs_f[to] = vs_f[top]
-                sp -= n
-            }
-            17 -> { pc = cd[pc] }
-            18 -> {
-                pilot a = sp - 1
-                if need_bool(a, "a condition") {
-                    sp -= 1
-                    if vs_i[a] == 0 { pc = cd[pc] } else { pc += 1 }
+            107 -> {
+                -- F_CMP: <
+                if ta == T_INT and tb == T_INT {
+                    tr = T_BOOL
+                    if xa < xb { xr = 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_BOOL
+                    if vs_f[qa] < vs_f[qb] { xr = 1 }
+                } else {
+                    slow_compare(2, a, b, depth)
                 }
             }
-            19 -> {
-                -- and
-                pilot a = sp - 1
-                if need_bool(a, "and") {
-                    if vs_i[a] == 0 {
-                        pc = cd[pc]
+            108 -> {
+                -- F_CMP: <=
+                if ta == T_INT and tb == T_INT {
+                    tr = T_BOOL
+                    if xa <= xb { xr = 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_BOOL
+                    if not (vs_f[qa] > vs_f[qb]) { xr = 1 }
+                } else {
+                    slow_compare(3, a, b, depth)
+                }
+            }
+            109 -> {
+                -- F_CMP: >
+                if ta == T_INT and tb == T_INT {
+                    tr = T_BOOL
+                    if xa > xb { xr = 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_BOOL
+                    if vs_f[qa] > vs_f[qb] { xr = 1 }
+                } else {
+                    slow_compare(4, a, b, depth)
+                }
+            }
+            110 -> {
+                -- F_CMP: >=
+                if ta == T_INT and tb == T_INT {
+                    tr = T_BOOL
+                    if xa >= xb { xr = 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_BOOL
+                    if not (vs_f[qa] < vs_f[qb]) { xr = 1 }
+                } else {
+                    slow_compare(5, a, b, depth)
+                }
+            }
+            111 -> {
+                -- F_CMP_JUMP: ==
+                if ta == T_INT and tb == T_INT {
+                    pilot j = cd[pc]
+                    if (xa == xb) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    pilot j = cd[pc]
+                    if (vs_f[qa] == vs_f[qb]) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else {
+                    slow_compare(0, a, b, depth)
+                }
+            }
+            112 -> {
+                -- F_CMP_JUMP: !=
+                if ta == T_INT and tb == T_INT {
+                    pilot j = cd[pc]
+                    if (xa != xb) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    pilot j = cd[pc]
+                    if (vs_f[qa] != vs_f[qb]) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else {
+                    slow_compare(1, a, b, depth)
+                }
+            }
+            113 -> {
+                -- F_CMP_JUMP: <
+                if ta == T_INT and tb == T_INT {
+                    pilot j = cd[pc]
+                    if (xa < xb) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    pilot j = cd[pc]
+                    if (vs_f[qa] < vs_f[qb]) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else {
+                    slow_compare(2, a, b, depth)
+                }
+            }
+            114 -> {
+                -- F_CMP_JUMP: <=
+                if ta == T_INT and tb == T_INT {
+                    pilot j = cd[pc]
+                    if (xa <= xb) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    pilot j = cd[pc]
+                    if (not (vs_f[qa] > vs_f[qb])) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else {
+                    slow_compare(3, a, b, depth)
+                }
+            }
+            115 -> {
+                -- F_CMP_JUMP: >
+                if ta == T_INT and tb == T_INT {
+                    pilot j = cd[pc]
+                    if (xa > xb) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    pilot j = cd[pc]
+                    if (vs_f[qa] > vs_f[qb]) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else {
+                    slow_compare(4, a, b, depth)
+                }
+            }
+            116 -> {
+                -- F_CMP_JUMP: >=
+                if ta == T_INT and tb == T_INT {
+                    pilot j = cd[pc]
+                    if (xa >= xb) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    pilot j = cd[pc]
+                    if (not (vs_f[qa] < vs_f[qb])) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else {
+                    slow_compare(5, a, b, depth)
+                }
+            }
+            117 -> {
+                -- F_INDEX
+                pilot mut hit = false
+                if ta == T_LIST and tb == T_INT {
+                    if xb >= 0 and xb < ob_len[xa] {
+                        pilot q = ob_start[xa] + xb
+                        hit = true
+                        tr = ar_t[q]
+                        xr = ar_i[q]
+                        if tr == T_NUM { nr = ar_f[q] }
+                    }
+                }
+                if not hit {
+                    if unfuse(a, b, depth) { index_op() }
+                }
+            }
+            118 -> {
+                -- F_SET_INDEX: a[b] = c, where c is a source
+                pilot c = w >> 44
+                pilot mut hit = false
+                if c != 0 and ta == T_LIST and tb == T_INT {
+                    if xb >= 0 and xb < ob_len[xa] {
+                        pilot q = ob_start[xa] + xb
+                        if c >= IMM0 and c < LOCAL0 {
+                            hit = true
+                            ar_t[q] = T_INT
+                            ar_i[q] = c - IMM_ZERO
+                        } else {
+                            pilot mut v = c
+                            if c >= LOCAL0 { v = fbase + c - LOCAL0 }
+                            pilot tv = vs_t[v]
+                            if tv != T_UNDEF {
+                                hit = true
+                                ar_t[q] = tv
+                                ar_i[q] = vs_i[v]
+                                if tv == T_NUM { ar_f[q] = vs_f[v] }
+                            }
+                        }
+                    }
+                }
+                if not hit { set_index_slow(a, b, c, depth) }
+            }
+            119 -> {
+                -- F_GET_FIELD: b is the field's name; the next int caches
+                -- type * 65536 + field + 1
+                pilot mut fi = 0 - 1
+                if ta == T_INST or ta == T_VAR {
+                    pilot ty = ob_a[xa]
+                    pilot seen = cd[pc]
+                    if seen >> 16 == ty and seen != 0 {
+                        fi = (seen & 65535) - 1
                     } else {
-                        sp -= 1
-                        pc += 1
+                        fi = type_field_index(ty, b)
+                        if fi >= 0 and fi < 65535 { cd[pc] = ty * 65536 + fi + 1 }
                     }
                 }
-            }
-            20 -> {
-                -- or
-                pilot a = sp - 1
-                if need_bool(a, "or") {
-                    if vs_i[a] == 1 {
-                        pc = cd[pc]
-                    } else {
-                        sp -= 1
-                        pc += 1
-                    }
-                }
-            }
-            21 -> {
-                pilot n = cd[pc]
                 pc += 1
-                call_value(sp - n - 1, n)
-            }
-            22 -> {
-                pilot name = cd[pc]
-                pilot n = cd[pc + 1]
-                pc += 2
-                invoke_at(sp - n - 1, name, n, FR_NORMAL)
-            }
-            23 -> { do_return() }
-            24 -> { make_closure() }
-            25 -> { binary(op) }
-            26 -> { binary(op) }
-            27 -> { binary(op) }
-            28 -> { binary(op) }
-            29 -> { binary(op) }
-            30 -> { binary(op) }
-            39 -> { binary(op) }
-            40 -> { binary(op) }
-            41 -> { binary(op) }
-            42 -> { binary(op) }
-            43 -> { binary(op) }
-            31 -> {
-                pilot a = sp - 1
-                pilot t = vs_t[a]
-                if t == T_INT {
-                    if vs_i[a] == INT_MIN {
-                        curse("integer overflow in -({vs_i[a]})")
-                    } else {
-                        vs_i[a] = 0 - vs_i[a]
-                    }
-                } else if t == T_NUM {
-                    vs_f[a] = 0.0 - vs_f[a]
-                } else if (t == T_INST or t == T_VAR) and find_method(t, vs_i[a], name_id("neg")) and mf_t == T_FUNC {
-                    call_func(mf_i, 1, a, FR_NORMAL)
+                if fi >= 0 {
+                    pilot q = ob_start[xa] + fi
+                    tr = ar_t[q]
+                    xr = ar_i[q]
+                    if tr == T_NUM { nr = ar_f[q] }
                 } else {
-                    pilot tn = type_name(t, vs_i[a])
-                    curse("can't negate a {tn}")
+                    if unfuse(a, 0, depth) { get_field_op(b) }
                 }
             }
-            32 -> {
-                pilot a = sp - 1
-                if need_bool(a, "not") { set_top_bool(vs_i[a] == 0) }
-            }
-            33 -> { equal_op(false) }
-            34 -> { equal_op(true) }
-            35 -> { compare_op(op) }
-            36 -> { compare_op(op) }
-            37 -> { compare_op(op) }
-            38 -> { compare_op(op) }
-            44 -> {
-                pilot a = sp - 1
-                if vs_t[a] != T_INT {
-                    curse("~ works on ints only")
-                } else {
-                    vs_i[a] = 0 - vs_i[a] - 1
-                }
-            }
-            45 -> {
-                pilot n = cd[pc]
-                pc += 1
-                pilot id = list_from_stack(n)
-                sp -= n
-                push_v(T_LIST, id, 0.0)
-            }
-            46 -> {
-                pilot n = cd[pc]
-                pc += 1
-                pilot id = map_new(n)
-                pilot s0 = sp - n * 2
-                pilot mut good = true
-                for each k in 0..n {
-                    pilot kq = s0 + k * 2
-                    if not key_ok(vs_t[kq]) {
-                        curse("map keys are words, ints or bools")
-                        good = false
-                        break
+            120 -> {
+                -- F_SET_FIELD: a.c = b, with the same cache
+                pilot name = w >> 44
+                pilot mut fi = 0 - 1
+                if (ta == T_INST or ta == T_VAR) and tb != T_UNDEF {
+                    pilot ty = ob_a[xa]
+                    pilot seen = cd[pc]
+                    if seen >> 16 == ty and seen != 0 {
+                        fi = (seen & 65535) - 1
+                    } else {
+                        fi = type_field_index(ty, name)
+                        if fi >= 0 and fi < 65535 { cd[pc] = ty * 65536 + fi + 1 }
                     }
-                    map_set(id, vs_t[kq], vs_i[kq], vs_f[kq], vs_t[kq + 1], vs_i[kq + 1], vs_f[kq + 1])
                 }
-                if good {
-                    sp = s0
-                    push_v(T_MAP, id, 0.0)
+                pc += 1
+                if fi >= 0 {
+                    pilot q = ob_start[xa] + fi
+                    ar_t[q] = tb
+                    ar_i[q] = xb
+                    if tb == T_NUM { ar_f[q] = vs_f[qb] }
+                } else {
+                    if unfuse(a, b, depth) { set_field_op(name) }
                 }
             }
-            47 -> {
-                pilot n = cd[pc]
-                pc += 1
-                pilot id = tuple_new(n)
-                pilot s = ob_start[id]
-                for each k in 0..n {
-                    pilot q = sp - n + k
-                    slot_set(s + k, vs_t[q], vs_i[q], vs_f[q])
+            121 -> {
+                -- F_PUSH
+                if ta == T_UNDEF {
+                    push_operand(a)
+                } else {
+                    vs_t[sp] = ta
+                    vs_i[sp] = xa
+                    if ta == T_NUM { vs_f[sp] = vs_f[qa] }
+                    sp += 1
                 }
-                sp -= n
-                push_v(T_TUPLE, id, 0.0)
             }
-            48 -> { index_op() }
-            49 -> { set_index_op() }
-            50 -> {
-                pilot name = cd[pc]
-                pc += 1
-                get_field_op(name)
+            122 -> {
+                -- F_PUSH2
+                if ta == T_UNDEF {
+                    push_operand(a)
+                } else {
+                    vs_t[sp] = ta
+                    vs_i[sp] = xa
+                    if ta == T_NUM { vs_f[sp] = vs_f[qa] }
+                    sp += 1
+                    push_operand(b)
+                }
             }
-            51 -> {
-                pilot name = cd[pc]
-                pc += 1
-                set_field_op(name)
+            123 -> {
+                -- F_MOVE: a to c
+                pilot c = w >> 44
+                pilot mut q = c
+                if c >= LOCAL0 { q = fbase + c - LOCAL0 }
+                if ta == T_UNDEF {
+                    push_operand(a)
+                } else {
+                    vs_t[q] = ta
+                    vs_i[q] = xa
+                    if ta == T_NUM { vs_f[q] = vs_f[qa] }
+                }
             }
-            52 -> {
-                sp -= 1
-                emit_line(show(vs_t[sp], vs_i[sp], vs_f[sp], false))
+            124 -> {
+                -- F_RETURN
+                if ta == T_UNDEF {
+                    push_operand(a)
+                } else {
+                    if open_upv.length() > 0 { close_upvalues(fbase) }
+                    if fr_host[fp] == FR_NORMAL {
+                        pc = fr_pc[fp]
+                        pilot q = fr_ret[fp]
+                        fp -= 1
+                        if fp >= 0 { fbase = fr_base[fp] }
+                        vs_t[q] = ta
+                        vs_i[q] = xa
+                        if ta == T_NUM { vs_f[q] = vs_f[qa] }
+                        sp = q + 1
+                    } else {
+                        if a != 0 { push_operand(a) } else { sp = depth }
+                        do_return()
+                    }
+                }
             }
-            53 -> {
-                pilot mut tag = T_SOME
-                if op == OP_MAKE_OK { tag = T_OK }
-                if op == OP_MAKE_ERR { tag = T_ERR }
-                pilot a = sp - 1
-                pilot b = box_new(tag, vs_t[a], vs_i[a], vs_f[a])
-                vs_t[a] = tag
-                vs_i[a] = b
-                vs_f[a] = 0.0
+            125 -> {
+                -- F_LOOP_LT
+                if ta == T_INT and tb == T_INT {
+                    if xa < xb { pc += 1 } else { pc = cd[pc] >> 8 }
+                } else {
+                    loop_curse(a, b)
+                }
             }
-            54 -> {
-                pilot mut tag = T_SOME
-                if op == OP_MAKE_OK { tag = T_OK }
-                if op == OP_MAKE_ERR { tag = T_ERR }
-                pilot a = sp - 1
-                pilot b = box_new(tag, vs_t[a], vs_i[a], vs_f[a])
-                vs_t[a] = tag
-                vs_i[a] = b
-                vs_f[a] = 0.0
+            126 -> {
+                -- F_LOOP_LE
+                if ta == T_INT and tb == T_INT {
+                    if xa <= xb { pc += 1 } else { pc = cd[pc] >> 8 }
+                } else {
+                    loop_curse(a, b)
+                }
             }
-            55 -> {
-                pilot mut tag = T_SOME
-                if op == OP_MAKE_OK { tag = T_OK }
-                if op == OP_MAKE_ERR { tag = T_ERR }
-                pilot a = sp - 1
-                pilot b = box_new(tag, vs_t[a], vs_i[a], vs_f[a])
-                vs_t[a] = tag
-                vs_i[a] = b
-                vs_f[a] = 0.0
+            127 -> {
+                -- F_NEXT_LT: a += 1, then the body again or on to the exit
+                if ta != T_INT or tb != T_INT {
+                    loop_curse(a, b)
+                } else {
+                    if xa < xb { vs_i[qa] = xa + 1 }
+                    if xa < xb - 1 { pc = cd[pc] >> 8 } else { pc += 1 }
+                }
             }
-            56 -> {
-                -- expr? : unwrap and skip the return path, or fall into it
-                pilot a = sp - 1
-                pilot t = vs_t[a]
-                if t == T_SOME or t == T_OK {
-                    pilot q = ob_start[vs_i[a]]
-                    vs_t[a] = ar_t[q]
-                    vs_i[a] = ar_i[q]
-                    vs_f[a] = ar_f[q]
-                    pc = cd[pc]
-                } else if t == T_NOBODY or t == T_ERR {
+            128 -> {
+                -- F_NEXT_LE
+                if ta != T_INT or tb != T_INT {
+                    loop_curse(a, b)
+                } else if xa < xb {
+                    vs_i[qa] = xa + 1
+                    pc = cd[pc] >> 8
+                } else {
                     pc += 1
-                } else {
-                    pilot tn = type_name(t, vs_i[a])
-                    curse("? needs a maybe or a result, got {tn}")
                 }
             }
-            57 -> {
-                -- a or else b
-                pilot a = sp - 1
-                pilot t = vs_t[a]
-                if t == T_SOME or t == T_OK {
-                    pilot q = ob_start[vs_i[a]]
-                    vs_t[a] = ar_t[q]
-                    vs_i[a] = ar_i[q]
-                    vs_f[a] = ar_f[q]
-                    pc = cd[pc]
-                } else if t == T_NOBODY or t == T_ERR {
-                    sp -= 1
-                    pc += 1
-                } else {
-                    pc = cd[pc]
-                }
-            }
-            58 -> {
-                pilot ty = cd[pc]
-                pilot n = cd[pc + 1]
-                pc += 2
-                new_inst_op(ty, n, pc)
-                pc += n
-            }
-            59 -> {
-                pilot incl = cd[pc]
+            _ -> { curse("internal: bad instruction {op} at {pc - 1}") }
+        }
+
+        if tr >= 0 {
+            pilot c = w >> 44
+            pilot mut q = c
+            if c == 0 {
+                q = sp
+                sp += 1
+            } else {
+                -- skips the F_MOVE that would take the slow path's result
                 pc += 1
-                pilot a = sp - 2
-                pilot b = sp - 1
-                if vs_t[a] != T_INT or vs_t[b] != T_INT {
-                    curse("a range needs two ints")
-                } else {
-                    pilot id = ob_new(T_RANGE, 0)
-                    ob_a[id] = vs_i[a]
-                    ob_b[id] = vs_i[b]
-                    ob_c[id] = incl
-                    sp -= 2
-                    push_v(T_RANGE, id, 0.0)
-                }
+                if c >= LOCAL0 { q = fbase + c - LOCAL0 }
             }
-            60 -> {
-                pilot a = sp - 1
-                if not iterable(vs_t[a]) {
-                    pilot tn = type_name(vs_t[a], vs_i[a])
-                    curse("a {tn} can't be looped over")
-                }
-            }
-            61 -> {
-                pilot base = fbase
-                pilot it = base + cd[pc]
-                pilot idx = base + cd[pc + 1]
-                if iter_next(it, idx) { pc += 3 } else { pc = cd[pc + 2] }
-            }
-            62 -> {
-                pilot n = cd[pc]
-                pc += 1
-                unpack_op(n)
-            }
-            63 -> {
-                pilot a = sp - 2
-                pilot b = sp - 1
-                pilot r = values_equal(vs_t[a], vs_i[a], vs_f[a], vs_t[b], vs_i[b], vs_f[b], 0)
-                sp -= 1
-                set_top_bool(r)
-            }
-            64 -> {
-                pilot incl = cd[pc]
-                pc += 1
-                pilot v = sp - 3
-                pilot lo = sp - 2
-                pilot hi = sp - 1
-                pilot mut r = false
-                if is_number(vs_t[v]) {
-                    pilot c1 = values_compare(vs_t[v], vs_i[v], vs_f[v], vs_t[lo], vs_i[lo], vs_f[lo])
-                    pilot c2 = values_compare(vs_t[v], vs_i[v], vs_f[v], vs_t[hi], vs_i[hi], vs_f[hi])
-                    if not cmp_bad {
-                        if incl == 1 { r = c1 >= 0 and c2 <= 0 } else { r = c1 >= 0 and c2 < 0 }
-                    }
-                }
-                sp -= 2
-                set_top_bool(r)
-            }
-            65 -> {
-                pilot tag = cd[pc]
-                pc += 1
-                set_top_bool(vs_t[sp - 1] == tag)
-            }
-            66 -> {
-                pilot target = cd[pc]
-                pc += 1
-                set_top_bool(is_type(vs_t[sp - 1], vs_i[sp - 1], target))
-            }
-            67 -> {
-                pilot seq = cd[pc]
-                pilot count = cd[pc + 1]
-                pc += 2
-                pilot a = sp - 1
-                pilot t = vs_t[a]
-                pilot mut r = false
-                if seq == 1 and t == T_LIST { r = ob_len[vs_i[a]] == count }
-                if seq == 0 and t == T_TUPLE { r = ob_len[vs_i[a]] == count }
-                set_top_bool(r)
-            }
-            68 -> {
-                pilot a = sp - 1
-                pilot q = ob_start[vs_i[a]]
-                vs_t[a] = ar_t[q]
-                vs_i[a] = ar_i[q]
-                vs_f[a] = ar_f[q]
-            }
-            69 -> {
-                pilot k = cd[pc]
-                pc += 1
-                get_elem_op(k)
-            }
-            70 -> {
-                pilot td = cd[pc]
-                pc += 1
-                check_type_op(td)
-            }
-            71 -> {
-                pilot ty = cd[pc]
-                pilot member = cd[pc + 1]
-                pc += 2
-                pilot e = mt_find(ty, member)
-                if e < 0 {
-                    curse("{nm_text[ty_name[ty]]} has no member named {nm_text[member]}")
-                } else {
-                    push_v(mt_t[e], mt_i[e], 0.0)
-                }
-            }
-            72 -> {
-                pilot ns = cd[pc]
-                pilot member = cd[pc + 1]
-                pc += 2
-                if ns_member(ns, member) { push_v(mf_t, mf_i, mf_f) }
-            }
-            73 -> {
-                sp -= 1
-                curse(show(vs_t[sp], vs_i[sp], vs_f[sp], false))
-            }
-            75 -> {
-                pilot n = cd[pc]
-                pc += 1
-                pilot mut b = ByteBuffer::with_capacity(64)
-                for each k in 0..n {
-                    pilot q = sp - n + k
-                    show_into(b, vs_t[q], vs_i[q], vs_f[q], false, 0)
-                }
-                pilot w = b.to_word()
-                b.release()
-                sp -= n
-                push_v(T_WORD, str_new(w), 0.0)
-            }
-            79 -> {
-                pilot k = cd[pc]
-                pc += 1
-                warn("warning: " + st_text[k_i[k]])
-            }
-            80 -> {
-                -- the end of a script's top level, or give back at top level
-                if fr_host[fp] == FR_MODULE {
-                    do_return()
-                } else {
-                    sp -= 1
-                    rt = vs_t[sp]
-                    ri = vs_i[sp]
-                    rf = vs_f[sp]
-                    vm_status = FKS_DONE
-                }
-            }
-            84 -> {
-                pilot a = sp - 2
-                pilot b = sp - 1
-                push_v(vs_t[a], vs_i[a], vs_f[a])
-                push_v(vs_t[b], vs_i[b], vs_f[b])
-            }
-            85 -> {
-                pilot base = fbase
-                pilot n = base + cd[pc]
-                pilot cap = base + cd[pc + 1]
-                pc += 2
-                if vs_t[cap] != T_INT {
-                    curse("a training arc's max needs an int")
-                } else {
-                    vs_i[n] += 1
-                    if vs_i[n] > vs_i[cap] { curse("The training arc ended and you are still weak.") }
-                }
-            }
-            86 -> {
-                pilot base = fbase
-                pilot q = base + cd[pc]
-                pilot stp = cd[pc + 1]
-                pilot mut step = 1
-                if stp >= 0 {
-                    pilot sq = base + stp
-                    if vs_t[sq] != T_INT {
-                        curse("a range step must be an int")
-                    } else if vs_i[sq] <= 0 {
-                        curse("a range step must be positive, got {vs_i[sq]}")
-                    }
-                    step = vs_i[sq]
-                }
-                if vm_status == ST_RUN {
-                    if vs_i[q] > INT_MAX - step { pc = cd[pc + 2] } else {
-                        vs_i[q] += step
-                        pc += 3
-                    }
-                }
-            }
-            87 -> {
-                pilot base = fbase
-                pilot a = base + cd[pc]
-                pilot b = base + cd[pc + 1]
-                pilot incl = cd[pc + 2]
-                if vs_t[a] != T_INT or vs_t[b] != T_INT {
-                    pilot an = type_name(vs_t[a], vs_i[a])
-                    pilot bn = type_name(vs_t[b], vs_i[b])
-                    curse("this loop needs ints, got {an} and {bn}")
-                } else {
-                    pilot mut go = vs_i[a] < vs_i[b]
-                    if incl == 1 { go = vs_i[a] <= vs_i[b] }
-                    if go { pc += 4 } else { pc = cd[pc + 3] }
-                }
-            }
-            88 -> {
-                -- a top-level ? that would return: stop like a curse
-                sp -= 1
-                pilot t = vs_t[sp]
-                if t == T_ERR {
-                    pilot q = ob_start[vs_i[sp]]
-                    curse(show(ar_t[q], ar_i[q], ar_f[q], false))
-                } else {
-                    curse("? found nobody at the top level")
-                }
-            }
-            89 -> {
-                pilot mi = cd[pc]
-                pc += 1
-                use_module(mi)
-            }
-            _ -> { curse("internal: bad opcode {op} at {pc - 1}") }
+            vs_t[q] = tr
+            vs_i[q] = xr
+            if tr == T_NUM { vs_f[q] = nr }
         }
     }
     give back vm_status
@@ -5443,6 +5986,406 @@ task make_closure() -> void {
         slot_set(s + k, T_UPV, u, 0.0)
     }
     push_v(T_FUNC, f, 0.0)
+}
+
+-- ════════════════════════════════════════════════════════════════════════
+-- Fusing: the compiler emits plain stack code; this pass rewrites a freshly
+-- compiled unit into packed instructions that name their operands, so the
+-- VM reads a + b out of the value file instead of pushing and popping it.
+--
+-- A packed instruction is one int:
+--   bits 0-7    the opcode (100 and up; plain opcodes stay below 100)
+--   bits 8-25   operand a
+--   bits 26-43  operand b
+--   bits 44-61  the destination c (or a third operand)
+-- An operand is 0 for the stack top (popped, or pushed as a destination),
+-- 1 .. CONST0-1 for a global, CONST0 .. STACK0-1 for a constant,
+-- IMM0 .. LOCAL0-1 for a small int (IMM_ZERO is 0) and LOCAL0 + slot for a
+-- local. Jumps, calls and returns of the 130s carry one operand from bit 8.
+--
+-- Every packed instruction knows only the common cases (ints, nums, lists,
+-- plain fields). For the rest it pushes its operands and runs the plain
+-- instruction; what follows it (a move to c, or the jump) then takes the
+-- result off the stack, also when an operator doctrine ran in between. The
+-- fast path skips that follower.
+-- ════════════════════════════════════════════════════════════════════════
+fixed pilot F_FIRST = 100
+fixed pilot F_ADD = 100
+fixed pilot F_SUB = 101
+fixed pilot F_MUL = 102
+fixed pilot F_DIV = 103
+fixed pilot F_MOD = 104
+-- EQ NE LT LE GT GE, in the order of the plain opcodes: a bool to c
+fixed pilot F_CMP = 105
+-- the same six, then a F_JUMP_IF_FALSE or F_JUMP_IF_TRUE follows
+fixed pilot F_CMP_JUMP = 111
+fixed pilot F_INDEX = 117
+fixed pilot F_SET_INDEX = 118
+fixed pilot F_GET_FIELD = 119
+fixed pilot F_SET_FIELD = 120
+fixed pilot F_PUSH = 121
+fixed pilot F_PUSH2 = 122
+fixed pilot F_MOVE = 123
+fixed pilot F_RETURN = 124
+fixed pilot F_LOOP_LT = 125
+fixed pilot F_LOOP_LE = 126
+fixed pilot F_NEXT_LT = 127
+fixed pilot F_NEXT_LE = 128
+fixed pilot F_JUMP = 130
+fixed pilot F_JUMP_IF_FALSE = 131
+fixed pilot F_JUMP_IF_TRUE = 132
+fixed pilot F_CALL = 133
+
+fixed pilot IMM0 = 32768
+fixed pilot IMM_ZERO = 49152
+fixed pilot LOCAL0 = 65536
+-- one past the largest operand (18 bits)
+fixed pilot OPERAND_END = 262144
+
+-- where a local was declared: its value is on the stack from here on
+pilot mut fz_marks: List<int> = []
+
+-- the unit being fused: the plain code and what is known about it
+pilot mut fz_code: List<int> = []
+pilot mut fz_line: List<int> = []
+-- 1 where control can arrive from elsewhere (or a mark sits)
+pilot mut fz_lead: List<int> = []
+pilot mut fz_map: List<int> = []
+pilot mut fz_file = 0
+pilot mut fz_from = 0
+-- operands read but not pushed yet, and the plain instruction of each
+pilot mut fz_pend: List<int> = []
+pilot mut fz_pat: List<int> = []
+-- jump operands to fill in once every instruction has its new address
+pilot mut fz_fix: List<int> = []
+pilot mut fz_to: List<int> = []
+
+-- how many ints the plain instruction at `at` takes
+task fz_size(at: int) -> int {
+    pilot op = fz_code[at]
+    if op == OP_CONST or op == OP_GET_LOCAL or op == OP_SET_LOCAL or op == OP_GET_GLOBAL or op == OP_SET_GLOBAL { give back 2 }
+    if op == OP_GET_UP or op == OP_SET_UP or op == OP_CLOSE_FROM or op == OP_POPN or op == OP_POPN_KEEP { give back 2 }
+    if op == OP_JUMP or op == OP_JUMP_IF_FALSE or op == OP_JIF_KEEP or op == OP_JIT_KEEP or op == OP_CALL { give back 2 }
+    if op == OP_LIST or op == OP_MAP or op == OP_TUPLE or op == OP_GET_FIELD or op == OP_SET_FIELD { give back 2 }
+    if op == OP_TRY_SKIP or op == OP_OR_ELSE or op == OP_RANGE or op == OP_UNPACK or op == OP_MATCH_RANGE { give back 2 }
+    if op == OP_IS_TAG or op == OP_IS_TYPE or op == OP_GET_ELEM or op == OP_CHECK_TYPE or op == OP_INTERP { give back 2 }
+    if op == OP_WARN or op == OP_USE { give back 2 }
+    if op == OP_INVOKE or op == OP_IS_SEQ or op == OP_GET_STATIC or op == OP_GET_NS or op == OP_TRAIN_STEP { give back 3 }
+    if op == OP_ITER_NEXT or op == OP_INC_LOCAL { give back 4 }
+    if op == OP_LT_LOCAL_JUMP { give back 5 }
+    if op == OP_NEW_INST { give back 3 + fz_code[at + 2] }
+    if op == OP_CLOSURE { give back 4 + fz_code[at + 2] * 2 }
+    give back 1
+}
+
+-- which operand of the plain instruction is a jump target (0 = none)
+task fz_target_operand(op: int) -> int {
+    if op == OP_JUMP or op == OP_JUMP_IF_FALSE or op == OP_JIF_KEEP or op == OP_JIT_KEEP or op == OP_TRY_SKIP or op == OP_OR_ELSE { give back 1 }
+    if op == OP_ITER_NEXT or op == OP_INC_LOCAL { give back 3 }
+    if op == OP_LT_LOCAL_JUMP { give back 4 }
+    give back 0
+}
+
+task fz_out(v: int, at: int) -> void {
+    cd.push(v)
+    cd_line.push(fz_line[at])
+    cd_file.push(fz_file)
+}
+
+task fz_abc(op: int, a: int, b: int, c: int, at: int) -> void {
+    fz_out(op | (a << 8) | (b << 26) | (c << 44), at)
+}
+
+-- a jump to the plain offset `to`, filled in at the end
+task fz_jump(op: int, to: int, at: int) -> void {
+    fz_fix.push(cd.length())
+    fz_to.push(to)
+    fz_out(op, at)
+}
+
+-- pushes the pending operands but the newest `keep`
+task fz_flush(keep: int) -> void {
+    pilot n = fz_pend.length() - keep
+    if n <= 0 { give back }
+    pilot mut k = 0
+    repeat while k < n {
+        if k + 1 < n {
+            fz_abc(F_PUSH2, fz_pend[k], fz_pend[k + 1], 0, fz_pat[k + 1])
+            k += 2
+        } else {
+            fz_abc(F_PUSH, fz_pend[k], 0, 0, fz_pat[k])
+            k += 1
+        }
+    }
+    -- the kept ones move to the front
+    pilot mut kept: List<int> = []
+    pilot mut kept_at: List<int> = []
+    for each q in n..fz_pend.length() {
+        kept.push(fz_pend[q])
+        kept_at.push(fz_pat[q])
+    }
+    fz_pend = kept
+    fz_pat = kept_at
+}
+
+task fz_hold(x: int, at: int) -> void {
+    fz_pend.push(x)
+    fz_pat.push(at)
+}
+
+-- takes the newest operand: a pending one, or 0 for the stack top
+task fz_take() -> int {
+    if fz_pend.length() == 0 { give back 0 }
+    fz_pat.pop()
+    give back fz_pend.pop()
+}
+
+-- a plain jump target, following jumps to jumps
+task fz_final(to: int) -> int {
+    pilot mut t = to
+    pilot mut hops = 0
+    repeat while t < fz_code.length() and fz_code[t] == OP_JUMP and hops < 8 {
+        t = fz_code[t + 1] - fz_from
+        hops += 1
+    }
+    give back t
+}
+
+-- the operand the SET at `at` stores to, 0 when it isn't one that fits
+task fz_slot(at: int) -> int {
+    if fz_code[at] == OP_SET_LOCAL and fz_code[at + 1] < OPERAND_END - LOCAL0 { give back LOCAL0 + fz_code[at + 1] }
+    if fz_code[at] == OP_SET_GLOBAL { give back fz_code[at + 1] + 1 }
+    give back 0
+}
+
+-- The operand a SET right after `next` stores to, when the instruction before
+-- it can write there itself: 0 when there is none.
+task fz_dest(next: int) -> int {
+    if next >= fz_code.length() or fz_lead[next] == 1 { give back 0 }
+    give back fz_slot(next)
+}
+
+-- Emits op a b -> c, taking a SET that follows as the destination. Returns
+-- the plain offset to go on from.
+task fz_with_dest(op: int, a: int, b: int, at: int, next: int) -> int {
+    pilot c = fz_dest(next)
+    fz_abc(op, a, b, c, at)
+    if c == 0 { give back next }
+    fz_abc(F_MOVE, 0, 0, c, next)
+    give back next + 2
+}
+
+-- Fuses the plain code from `from` to the end of cd. Tasks compiled in it are
+-- the protos from first_proto on.
+task fuse_unit(from: int, first_proto: int) -> void {
+    pilot n = cd.length() - from
+    fz_from = from
+    fz_file = cd_file[from]
+    fz_code = List::filled(0, n)
+    fz_line = List::filled(0, n)
+    fz_lead = List::filled(0, n + 1)
+    fz_map = List::filled(0, n + 1)
+    fz_pend.clear()
+    fz_pat.clear()
+    fz_fix.clear()
+    fz_to.clear()
+    pilot mut k = n - 1
+    repeat while k >= 0 {
+        fz_code[k] = cd.pop()
+        fz_line[k] = cd_line.pop()
+        cd_file.pop()
+        k -= 1
+    }
+    -- leaders: jump targets, task entries and declarations
+    pilot mut at = 0
+    repeat while at < n {
+        pilot op = fz_code[at]
+        pilot t = fz_target_operand(op)
+        if t > 0 { fz_lead[fz_code[at + t] - from] = 1 }
+        -- the body of a counted loop: F_NEXT jumps straight back to it
+        if op == OP_LT_LOCAL_JUMP { fz_lead[at + 5] = 1 }
+        at += fz_size(at)
+    }
+    for each p in first_proto..pr_entry.length() {
+        if pr_entry[p] >= from { fz_lead[pr_entry[p] - from] = 1 }
+    }
+    for each m in 0..fz_marks.length() { fz_lead[fz_marks[m] - from] = 1 }
+
+    at = 0
+    repeat while at < n {
+        if fz_lead[at] == 1 { fz_flush(0) }
+        fz_map[at] = cd.length()
+        at = fuse_one(at)
+    }
+    fz_flush(0)
+    fz_map[n] = cd.length()
+
+    for each f in 0..fz_fix.length() {
+        pilot q = fz_fix[f]
+        pilot to = fz_map[fz_to[f]]
+        if cd[q] >= F_FIRST { cd[q] = cd[q] | (to << 8) } else { cd[q] = to }
+    }
+    for each p in first_proto..pr_entry.length() {
+        if pr_entry[p] >= from { pr_entry[p] = fz_map[pr_entry[p] - from] }
+    }
+    -- no frame can push more than the unit has code for
+    if n > stack_need { stack_need = n }
+    stack_room(stack_need)
+    fz_code.clear()
+    fz_line.clear()
+    fz_marks.clear()
+}
+
+-- Fuses the plain instruction at `at` (and maybe the next); returns the plain
+-- offset to go on from.
+task fuse_one(at: int) -> int {
+    pilot op = fz_code[at]
+    pilot next = at + fz_size(at)
+
+    if op == OP_GET_LOCAL and fz_code[at + 1] < OPERAND_END - LOCAL0 {
+        fz_hold(LOCAL0 + fz_code[at + 1], at)
+        give back next
+    }
+    if op == OP_GET_GLOBAL {
+        fz_hold(fz_code[at + 1] + 1, at)
+        give back next
+    }
+    if op == OP_CONST {
+        pilot c = fz_code[at + 1]
+        if k_t[c] == T_INT and k_i[c] >= IMM0 - IMM_ZERO and k_i[c] < LOCAL0 - IMM_ZERO {
+            fz_hold(IMM_ZERO + k_i[c], at)
+            give back next
+        }
+        if c < STACK0 - CONST0 {
+            fz_hold(CONST0 + c, at)
+            give back next
+        }
+    }
+
+    if op == OP_SET_LOCAL or op == OP_SET_GLOBAL {
+        pilot c = fz_slot(at)
+        if c > 0 {
+            pilot a = fz_take()
+            fz_flush(0)
+            fz_abc(F_MOVE, a, 0, c, at)
+            give back next
+        }
+    }
+
+    if op >= OP_ADD and op <= OP_MOD {
+        pilot b = fz_take()
+        pilot a = fz_take()
+        fz_flush(0)
+        give back fz_with_dest(F_ADD + op - OP_ADD, a, b, at, next)
+    }
+    if op == OP_INDEX {
+        pilot b = fz_take()
+        pilot a = fz_take()
+        fz_flush(0)
+        give back fz_with_dest(F_INDEX, a, b, at, next)
+    }
+    if op == OP_GET_FIELD and fz_code[at + 1] < OPERAND_END {
+        pilot a = fz_take()
+        fz_flush(0)
+        pilot c = fz_dest(next)
+        fz_abc(F_GET_FIELD, a, fz_code[at + 1], c, at)
+        -- the inline cache: the type and field index seen last
+        fz_out(0, at)
+        if c == 0 { give back next }
+        fz_abc(F_MOVE, 0, 0, c, next)
+        give back next + 2
+    }
+    if op == OP_SET_FIELD and fz_code[at + 1] < OPERAND_END {
+        pilot v = fz_take()
+        pilot o = fz_take()
+        fz_flush(0)
+        fz_abc(F_SET_FIELD, o, v, fz_code[at + 1], at)
+        fz_out(0, at)
+        give back next
+    }
+    if op == OP_SET_INDEX {
+        pilot v = fz_take()
+        pilot i = fz_take()
+        pilot o = fz_take()
+        fz_flush(0)
+        fz_abc(F_SET_INDEX, o, i, v, at)
+        give back next
+    }
+
+    if op >= OP_EQ and op <= OP_GE {
+        pilot b = fz_take()
+        pilot a = fz_take()
+        fz_flush(0)
+        if next < fz_code.length() and fz_lead[next] == 0 {
+            pilot follow = fz_code[next]
+            if follow == OP_JUMP_IF_FALSE {
+                fz_abc(F_CMP_JUMP + op - OP_EQ, a, b, 0, at)
+                fz_jump(F_JUMP_IF_FALSE, fz_final(fz_code[next + 1] - fz_from), next)
+                give back next + 2
+            }
+            -- and / or whose whole value is only a condition
+            if follow == OP_JIF_KEEP or follow == OP_JIT_KEEP {
+                pilot to = fz_code[next + 1] - fz_from
+                if to < fz_code.length() and fz_code[to] == OP_JUMP_IF_FALSE {
+                    fz_abc(F_CMP_JUMP + op - OP_EQ, a, b, 0, at)
+                    if follow == OP_JIF_KEEP {
+                        fz_jump(F_JUMP_IF_FALSE, fz_final(fz_code[to + 1] - fz_from), next)
+                    } else {
+                        fz_lead[to + 2] = 1
+                        fz_jump(F_JUMP_IF_TRUE, to + 2, next)
+                    }
+                    give back next + 2
+                }
+            }
+        }
+        give back fz_with_dest(F_CMP + op - OP_EQ, a, b, at, next)
+    }
+
+    if op == OP_RETURN {
+        pilot a = fz_take()
+        fz_flush(0)
+        fz_abc(F_RETURN, a, 0, 0, at)
+        give back next
+    }
+
+    -- everything else works on the stack
+    fz_flush(0)
+    if op == OP_JUMP {
+        fz_jump(F_JUMP, fz_final(fz_code[at + 1] - fz_from), at)
+        give back next
+    }
+    if op == OP_JUMP_IF_FALSE {
+        fz_jump(F_JUMP_IF_FALSE, fz_final(fz_code[at + 1] - fz_from), at)
+        give back next
+    }
+    if op == OP_CALL {
+        fz_out(F_CALL | (fz_code[at + 1] << 8), at)
+        give back next
+    }
+    if op == OP_LT_LOCAL_JUMP and fz_code[at + 1] < OPERAND_END - LOCAL0 and fz_code[at + 2] < OPERAND_END - LOCAL0 {
+        fz_abc(F_LOOP_LT + fz_code[at + 3], LOCAL0 + fz_code[at + 1], LOCAL0 + fz_code[at + 2], 0, at)
+        fz_jump(F_JUMP_IF_FALSE, fz_final(fz_code[at + 4] - fz_from), at)
+        give back next
+    }
+    if op == OP_INC_LOCAL and fz_code[at + 2] < 0 and next < fz_code.length() and fz_lead[next] == 0 and fz_code[next] == OP_JUMP {
+        -- i += 1 and back to the test: one instruction when i fits an operand
+        pilot top = fz_code[next + 1] - fz_from
+        if fz_code[top] == OP_LT_LOCAL_JUMP and fz_code[top + 1] == fz_code[at + 1] and fz_code[top + 4] == fz_code[at + 3] and fz_code[top + 1] < OPERAND_END - LOCAL0 and fz_code[top + 2] < OPERAND_END - LOCAL0 {
+            fz_abc(F_NEXT_LT + fz_code[top + 3], LOCAL0 + fz_code[top + 1], LOCAL0 + fz_code[top + 2], 0, at)
+            fz_jump(F_JUMP, top + 5, at)
+            fz_jump(F_JUMP, fz_final(fz_code[at + 3] - fz_from), at)
+            give back next + 2
+        }
+    }
+    pilot t = fz_target_operand(op)
+    for each q in at..next {
+        if t > 0 and q == at + t {
+            fz_jump(0, fz_code[q] - fz_from, at)
+        } else {
+            fz_out(fz_code[q], at)
+        }
+    }
+    give back next
 }
 
 -- ════════════════════════════════════════════════════════════════════════
@@ -5608,6 +6551,8 @@ task compile_unit(file: word, source: word, is_main: bool) -> int {
     c_main_proto = 0 - 1
     c_miracles = 0
     prescan_types()
+    fz_marks.clear()
+    pilot unit = here()
     pilot skip = emit_jump(OP_JUMP)
     pilot proto = proto_new(name_id("<script>"))
     pilot entry = here()
@@ -5666,7 +6611,8 @@ task compile_unit(file: word, source: word, is_main: bool) -> int {
     patch(skip)
     check_impls()
     if not c_ok() { give back 0 - 1 }
-    give back entry
+    fuse_unit(unit, proto)
+    give back pr_entry[proto]
 }
 
 -- ── modules ──────────────────────────────────────────────────────────────
