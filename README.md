@@ -32,12 +32,35 @@ Needs FREAK 0.16.1.
 
 ```
 freak test                         # tests/scripts/*.fks + the embedding API
-cd cli && freak build              # the fks binary (cli/src/main)
+cd cli && freak build --O3 --flto  # the fks binary (cli/src/main)
 sh tests/common_check.sh path/to/fks   # FREAK common core: same output
 ```
 
+`--O3 --flto` makes scripts run 30 to 40% faster than a plain `freak build`;
+use it for a program that embeds FreakScript too.
+
 Script tests are `.fks` files with the expected output in `--> ` comment
 lines and an expected curse in a `--! ` line.
+
+When you change the compiler or the VM, compare it with a build from before
+the change: `tests/fuzz.py old_fks new_fks 5000` runs random scripts under
+both and reports any difference in output, error or exit code.
+
+## Speed
+
+`bench/run.sh path/to/fks` times the scripts in `bench/` against the same
+programs in Python. Best of three, process start included, on a 4-core
+Linux x64 cloud machine with CPython 3.13:
+
+| bench | v0.1.0 | now | CPython |
+|---|---|---|---|
+| fib (calls) | 143 ms | 28 ms | 30 ms |
+| loop (int arithmetic) | 244 ms | 36 ms | 78 ms |
+| mandel (num arithmetic) | 149 ms | 23 ms | 26 ms |
+| methods | 76 ms | 21 ms | 29 ms |
+| objects (shapes) | 118 ms | 42 ms | 44 ms |
+| sieve (list indexing) | 199 ms | 42 ms | 34 ms |
+| collections (word-keyed maps) | 263 ms | 127 ms | 56 ms |
 
 ## Embedding
 

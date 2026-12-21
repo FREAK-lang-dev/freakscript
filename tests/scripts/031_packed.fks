@@ -1,0 +1,86 @@
+-- edges of the packed instructions: every fast path has to fall back to
+-- the same answer (or the same curse) as the plain one
+pilot mut g = 9223372036854775806
+g += 1
+say g
+pilot big = 9223372036854775807
+task near(a, b) => a - b
+say near(0 - big, 1)
+-- small immediates end at 16382; bigger ones are constants
+pilot mut n = 0
+n += 16382
+n += 16383
+n -= 100000
+say n
+-- counted loops: both ends, empty, stepping, changed counter variable
+for each i in 3..3 { say "never" }
+for each i in 0..=0 { say "once {i}" }
+for each i in 2..5 {
+    pilot mut k = i
+    k += 10
+    if i == 3 { continue }
+    say k
+}
+pilot top = 3
+for each i in 0..top {
+    if i == 1 { break }
+    say "i {i}"
+}
+-- mixed int and num
+pilot mut f = 1
+f = f + 0.5
+f *= 2
+say f
+say 3 < 3.5 and 4.0 >= 4 and 1 == 1.0
+-- doctrines behind operators, in conditions and in assignments
+shape V { a: int }
+impl Add for V { task add(self, o) => V { a: self.a + o.a } }
+impl Ord for V { task compare(self, o) => self.a - o.a }
+impl Eq for V { task equals(self, o) => self.a == o.a }
+pilot mut v = V { a: 1 }
+v += V { a: 4 }
+if v > (V { a: 2 }) and not (v == V { a: 6 }) { say "v {v.a}" }
+while v < (V { a: 7 }) { v = v + V { a: 1 } }
+say v
+-- one call site, many receivers: field and method caches must not mix
+shape W { b: int, a: int }
+impl V { task twice(self) => self.a * 2 }
+impl W { task twice(self) => self.a * 2 + self.b }
+for each x in [V { a: 1 }, W { a: 2, b: 100 }, V { a: 3 }, W { b: 0, a: 4 }] {
+    x.a += 1
+    say "{x.a} {x.twice()}"
+}
+for each x in [[1, 2], "abc", {"k": 1}] { say x.length() }
+-- and / or give back their operand's truth, not their neighbour's
+pilot (p, q) = (true, false)
+if (p or q) and (q or p) and not (q and p) { say "logic" }
+say p and q
+say p or q
+-- a counter captured by closures is a new one every round
+pilot fs = []
+for each i in 0..3 { fs.push(|| i * i) }
+say fs.map(|h| h())
+say big - 1 + 2
+--> 9223372036854775807
+--> -9223372036854775808
+--> -67235
+--> once 0
+--> 12
+--> 14
+--> i 0
+--> 3
+--> true
+--> v 5
+--> V { a: 7 }
+--> 2 4
+--> 3 106
+--> 4 8
+--> 5 10
+--> 2
+--> 3
+--> 1
+--> logic
+--> false
+--> true
+--> [0, 1, 4]
+--! integer overflow in 9223372036854775806 + 2

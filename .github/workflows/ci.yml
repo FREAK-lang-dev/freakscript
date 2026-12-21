@@ -59,7 +59,7 @@ jobs:
 
       - name: Build the fks CLI
         working-directory: cli
-        run: freak build
+        run: freak build --O3 --flto
 
       - name: CLI smoke
         run: |
