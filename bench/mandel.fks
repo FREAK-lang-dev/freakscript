@@ -1,0 +1,21 @@
+task mandel(size, depth) {
+    pilot mut inside = 0
+    for each py in 0..size {
+        for each px in 0..size {
+            pilot cr = 3.0 * px / size - 2.0
+            pilot ci = 2.0 * py / size - 1.0
+            pilot mut zr = 0.0
+            pilot mut zi = 0.0
+            pilot mut k = 0
+            while k < depth and zr * zr + zi * zi < 4.0 {
+                pilot t = zr * zr - zi * zi + cr
+                zi = 2.0 * zr * zi + ci
+                zr = t
+                k += 1
+            }
+            if k == depth { inside += 1 }
+        }
+    }
+    give back inside
+}
+say mandel(100, 50)
