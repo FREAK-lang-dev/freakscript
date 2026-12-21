@@ -142,7 +142,8 @@ pilot mut nm_ns: List<int> = []
 task word_hash(w: word) -> int {
     pilot mut h = 5381
     pilot n = w.byte_length()
-    for each i in 0..n { h = (h * 33 + w.byte_at(i)) % 2147483647 }
+    -- 44 bits, so h * 33 + 255 never leaves an int
+    for each i in 0..n { h = (h * 33 + w.byte_at(i)) & 17592186044415 }
     give back h
 }
 
@@ -184,6 +185,8 @@ pilot mut st_text: List<word> = []
 -- 1 = permanent (a constant), never collected
 pilot mut st_perm: List<int> = []
 pilot mut st_mark: List<int> = []
+-- the hash of a word used as a map key, -1 until one is needed
+pilot mut st_hash: List<int> = []
 pilot mut st_free: List<int> = []
 pilot mut st_live = 0
 
@@ -193,11 +196,13 @@ task str_new(w: word) -> int {
         pilot id = st_free.pop()
         st_text[id] = w
         st_perm[id] = 0
+        st_hash[id] = 0 - 1
         give back id
     }
     st_text.push(w)
     st_perm.push(0)
     st_mark.push(0)
+    st_hash.push(0 - 1)
     give back st_text.length() - 1
 }
 
@@ -572,7 +577,13 @@ task box_new(tag: int, t: int, i: int, f: num) -> int {
 -- (ob_a = start, ob_b = capacity) holds entry index + 1, 0 = empty.
 
 task key_hash(t: int, i: int) -> int {
-    if t == T_WORD { give back word_hash(st_text[i]) }
+    if t == T_WORD {
+        pilot known = st_hash[i]
+        if known >= 0 { give back known }
+        pilot h = word_hash(st_text[i])
+        st_hash[i] = h
+        give back h
+    }
     if t == T_INT {
         pilot mut h = i % 2147483647
         if h < 0 { h = 0 - h }
@@ -1048,7 +1059,10 @@ task mt_find(owner: int, name: int) -> int {
     give back 0 - 1
 }
 
+-- goes up whenever a method table changes, so call sites drop what they cached
+pilot mut mt_version = 1
 task mt_set(owner: int, name: int, t: int, i: int) -> void {
+    mt_version += 1
     if mt_slots.length() == 0 { mt_rehash(1024) }
     pilot e = mt_find(owner, name)
     if e >= 0 {
@@ -4023,12 +4037,7 @@ task push_frame(clo: int, base: int, ret: int, kind: int, entry: int) -> bool {
         give back false
     }
     fp += 1
-    if fp >= fr_room {
-        pilot mut room = fr_room * 2
-        if room < 64 { room = 64 }
-        fr_m = block_grow(fr_m, fr_room << 6, room << 6)
-        fr_room = room
-    }
+    if fp >= fr_room { frame_room() }
     fr_clo_set(fp, clo)
     fr_base_set(fp, base)
     fr_ret_set(fp, ret)
@@ -4040,18 +4049,32 @@ task push_frame(clo: int, base: int, ret: int, kind: int, entry: int) -> bool {
     give back true
 }
 
+task frame_room() -> void {
+    pilot mut room = fr_room * 2
+    if room < 64 { room = 64 }
+    fr_m = block_grow(fr_m, fr_room << 6, room << 6)
+    fr_room = room
+}
+
 task arity_curse(name: word, want: int, given: int) -> void {
     curse("{name} wants {want} argument(s), got {given}")
 }
 
 -- Calls the user task f with argc args at sp-argc. ret = result slot.
 task call_func(f: int, argc: int, ret: int, kind: int) -> bool {
-    pilot proto = ob_a(f)
-    if pr_arity[proto] != argc {
+    -- the task's entry and arity, kept in the object after its first call
+    pilot mut how = ob_b(f)
+    if how == 0 {
+        pilot proto = ob_a(f)
+        how = (pr_entry[proto] << 16) | pr_arity[proto]
+        ob_b_set(f, how)
+    }
+    if how & 65535 != argc {
+        pilot proto = ob_a(f)
         arity_curse(nm_text[pr_name[proto]], pr_arity[proto], argc)
         give back false
     }
-    give back push_frame(f, sp - argc, ret, kind, pr_entry[proto])
+    give back push_frame(f, sp - argc, ret, kind, how >> 16)
 }
 
 -- the result of a native call or host answer lands in slot ret
@@ -4919,6 +4942,9 @@ task do_return() -> void {
     after_return(kind)
 }
 
+-- where "..." with interpolations is put together
+pilot mut text_buf = ByteBuffer::with_capacity(256)
+
 -- one plain instruction; pc is already past its opcode
 task run_plain(op: int) -> void {
     when op {
@@ -5342,13 +5368,12 @@ task run_plain(op: int) -> void {
         75 -> {
             pilot n = code(pc)
             pc += 1
-            pilot mut b = ByteBuffer::with_capacity(64)
+            text_buf.clear()
             for each k in 0..n {
                 pilot q = sp - n + k
-                show_into(b, vs_t(q), vs_i(q), vs_f(q), false, 0)
+                show_into(text_buf, vs_t(q), vs_i(q), vs_f(q), false, 0)
             }
-            pilot w = b.to_word()
-            b.release()
+            pilot w = text_buf.to_word()
             sp -= n
             push_v(T_WORD, str_new(w), 0.0)
         }
@@ -5478,6 +5503,81 @@ task slow_compare(op: int, a: int, b: int, depth: int) -> void {
     if op < 2 { equal_op(op == 1) } else { compare_op(OP_EQ + op) }
 }
 
+-- F_INVOKE: a method call that remembers what it found last time. The first
+-- cached int is the receiver's kind (method table version, type, tag), the
+-- second the method: its index, then 1 for a native, 2 for push on a list.
+task invoke_cached(w: int) -> void {
+    pilot argc = (w >> 8) & 262143
+    pilot name = (w >> 26) & 262143
+    pilot at = sp - argc - 1
+    pilot t = vs_t(at)
+    pilot i = vs_i(at)
+    pilot mut key = (mt_version << 32) | t
+    if t == T_INST or t == T_VAR { key = key | (ob_a(i) << 6) }
+    pilot spot = pc
+    pc += 2
+    if code(spot) == key {
+        pilot found = code(spot + 1)
+        pilot how = found & 3
+        if how == 2 {
+            if argc == 1 {
+                list_push(i, vs_t(sp - 1), vs_i(sp - 1), vs_f(sp - 1))
+                sp = at + 1
+                vs_t_set(at, T_NOBODY)
+                vs_i_set(at, 0)
+                give back
+            }
+            call_native(found >> 2, at, argc + 1, at)
+        } else if how == 1 {
+            call_native(found >> 2, at, argc + 1, at)
+        } else {
+            call_func(found >> 2, argc + 1, at, FR_NORMAL)
+        }
+        give back
+    }
+    if t != T_NS and t != T_TYPE {
+        pilot mut plain = true
+        -- a field holding a task wins over a method: never cached
+        if t == T_INST or t == T_VAR { plain = type_field_index(ob_a(i), name) < 0 }
+        if plain and find_method(t, i, name) {
+            if mf_t == T_NATIVE {
+                pilot mut how = 1
+                if t == T_LIST and nt_code[mf_i] == NAT_LIST_PUSH { how = 2 }
+                code_set(spot + 1, (mf_i << 2) | how)
+                code_set(spot, key)
+            } else if mf_t == T_FUNC and pr_self[ob_a(mf_i)] == 1 {
+                code_set(spot + 1, mf_i << 2)
+                code_set(spot, key)
+            }
+        }
+    }
+    invoke_at(at, name, argc, FR_NORMAL)
+}
+
+-- F_NEW: the fields' values are on the stack
+task new_fused(w: int) -> void {
+    pilot n = (w >> 8) & 262143
+    pilot ty = (w >> 26) & 262143
+    pilot flags = w >> 44
+    pilot mut kind = T_INST
+    if flags & 1 == 1 { kind = T_VAR }
+    pilot id = ob_new(kind, n)
+    ob_a_set(id, ty)
+    ob_len_set(id, n)
+    pilot s = ob_start(id)
+    pilot from = sp - n
+    for each k in 0..n {
+        pilot mut to = s + k
+        if flags > 1 { to = s + code(pc + k) }
+        ar_t_set(to, vs_t(from + k))
+        ar_i_set(to, vs_i(from + k))
+    }
+    if flags > 1 { pc += n }
+    sp = from + 1
+    vs_t_set(from, kind)
+    vs_i_set(from, id)
+}
+
 -- the loop bounds of a counted for each
 task loop_curse(a: int, b: int) -> void {
     pilot qa = fbase + a - LOCAL0
@@ -5523,6 +5623,18 @@ task vm_loop() -> int {
                 pilot n = w >> 8
                 pilot at = sp - n - 1
                 if vs_t(at) == T_FUNC { call_func(vs_i(at), n, at, FR_NORMAL) } else { call_value(at, n) }
+                continue
+            }
+            if op == F_POPN {
+                sp -= w >> 8
+                continue
+            }
+            if op == F_INVOKE {
+                invoke_cached(w)
+                continue
+            }
+            if op == F_NEW {
+                new_fused(w)
                 continue
             }
             pilot q = sp - 1
@@ -5959,6 +6071,25 @@ task vm_loop() -> int {
                     pc += 1
                 }
             }
+            129 -> {
+                -- F_ITER: pushes the next element, or jumps out
+                if ta == T_LIST {
+                    if xb < ob_len(xa) {
+                        pilot q = ob_start(xa) + xb
+                        vs_i_set(qb, xb + 1)
+                        vs_t_set(sp, ar_t(q))
+                        vs_i_set(sp, ar_i(q))
+                        sp += 1
+                        pc += 1
+                    } else {
+                        pc = code(pc) >> 8
+                    }
+                } else if iter_next(qa, qb) {
+                    pc += 1
+                } else {
+                    pc = code(pc) >> 8
+                }
+            }
             _ -> { curse("internal: bad instruction {op} at {pc - 1}") }
         }
 
@@ -6069,6 +6200,13 @@ fixed pilot F_JUMP = 130
 fixed pilot F_JUMP_IF_FALSE = 131
 fixed pilot F_JUMP_IF_TRUE = 132
 fixed pilot F_CALL = 133
+-- argc from bit 8, the name from bit 26; two ints of cache follow
+fixed pilot F_INVOKE = 134
+-- F_POPN n: drops n values; F_NEW: see fuse_new
+fixed pilot F_POPN = 135
+fixed pilot F_NEW = 136
+-- a is the iterable, b the hidden position; a F_JUMP_IF_FALSE follows
+fixed pilot F_ITER = 129
 
 fixed pilot IMM0 = 32768
 fixed pilot IMM_ZERO = 49152
@@ -6271,6 +6409,32 @@ task fuse_unit(from: int, first_proto: int) -> void {
     fz_marks.clear()
 }
 
+-- A shape literal whose fields all check out: F_NEW with the field count from
+-- bit 8, the type from bit 26, bit 44 set for a variant case and bit 45 when
+-- the literal's order isn't the shape's; then each value's field follows.
+-- Returns false when something is off: the plain instruction says what.
+task fuse_new(at: int) -> bool {
+    pilot ty = fz_code[at + 1]
+    pilot n = fz_code[at + 2]
+    if n != ty_fcount[ty] or ty >= OPERAND_END or n >= OPERAND_END { give back false }
+    pilot mut order: List<int> = []
+    pilot mut sorted = 1
+    for each k in 0..n {
+        pilot fi = type_field_index(ty, fz_code[at + 3 + k])
+        if fi < 0 or order.contains(fi) { give back false }
+        if fi != k { sorted = 0 }
+        order.push(fi)
+    }
+    pilot mut w = F_NEW | (n << 8) | (ty << 26)
+    if ty_kind[ty] == TY_CASE { w = w | (1 << 44) }
+    if sorted == 0 { w = w | (1 << 45) }
+    fz_out(w, at)
+    if sorted == 0 {
+        for each k in 0..n { fz_out(order[k], at) }
+    }
+    give back true
+}
+
 -- Fuses the plain instruction at `at` (and maybe the next); returns the plain
 -- offset to go on from.
 task fuse_one(at: int) -> int {
@@ -6395,6 +6559,24 @@ task fuse_one(at: int) -> int {
     }
     if op == OP_CALL {
         fz_out(F_CALL | (fz_code[at + 1] << 8), at)
+        give back next
+    }
+    if op == OP_INVOKE and fz_code[at + 1] < OPERAND_END and fz_code[at + 2] < OPERAND_END {
+        fz_abc(F_INVOKE, fz_code[at + 2], fz_code[at + 1], 0, at)
+        fz_out(0, at)
+        fz_out(0, at)
+        give back next
+    }
+    if op == OP_POP or op == OP_POPN {
+        pilot mut n = 1
+        if op == OP_POPN { n = fz_code[at + 1] }
+        fz_out(F_POPN | (n << 8), at)
+        give back next
+    }
+    if op == OP_NEW_INST and fuse_new(at) { give back next }
+    if op == OP_ITER_NEXT and fz_code[at + 1] < OPERAND_END - LOCAL0 and fz_code[at + 2] < OPERAND_END - LOCAL0 {
+        fz_abc(F_ITER, LOCAL0 + fz_code[at + 1], LOCAL0 + fz_code[at + 2], 0, at)
+        fz_jump(F_JUMP_IF_FALSE, fz_final(fz_code[at + 3] - fz_from), at)
         give back next
     }
     if op == OP_LT_LOCAL_JUMP and fz_code[at + 1] < OPERAND_END - LOCAL0 and fz_code[at + 2] < OPERAND_END - LOCAL0 {
@@ -6907,6 +7089,9 @@ task def_global(name: word, code: int, arity: int) -> void {
     global_set(g, T_NATIVE, n, 0.0)
     gc_fixed_names.push(name_id(name))
 }
+
+-- the native code of List.push, which method calls run directly
+fixed pilot NAT_LIST_PUSH = 402
 
 task def_method(tag: int, name: word, code: int, arity: int) -> void {
     -- arity counts the receiver
@@ -8776,6 +8961,7 @@ task fks_reset_state() -> void {
     st_text.clear()
     st_perm.clear()
     st_mark.clear()
+    st_hash.clear()
     st_free.clear()
     st_live = 0
     ob_count = 0
