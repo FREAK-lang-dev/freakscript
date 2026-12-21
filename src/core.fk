@@ -35,6 +35,8 @@ fixed pilot T_DOCTRINE = 19
 -- internal tags, never seen by scripts
 fixed pilot T_UPV = 30
 fixed pilot T_TOMB = 31
+-- the tag of a global nobody has set yet
+fixed pilot T_UNDEF = 32
 
 -- ── run statuses (public) ─────────────────────────────────────────────────
 fixed pilot FKS_DONE = 0
@@ -324,6 +326,16 @@ task ob_reserve(id: int, need: int) -> void {
 }
 
 -- ── the value stack, frames, globals ─────────────────────────────────────
+-- One value file holds every operand the fused instructions can name:
+--   vs[0]                       unused (operand 0 means "the stack top")
+--   vs[1 .. GLOBALS_MAX]        global g lives at g + 1
+--   vs[CONST0 .. STACK0 - 1]    constant k lives at CONST0 + k (the first ones)
+--   vs[STACK0 ..]               the stack
+-- vs_f[q] only means something while vs_t[q] is T_NUM: int results leave the
+-- old num behind.
+fixed pilot GLOBALS_MAX = 16382
+fixed pilot CONST0 = 16384
+fixed pilot STACK0 = 32768
 pilot mut vs_t: List<int> = []
 pilot mut vs_i: List<int> = []
 pilot mut vs_f: List<num> = []
@@ -337,11 +349,9 @@ pilot mut fr_pc: List<int> = []
 pilot mut fr_host: List<int> = []
 pilot mut fp = 0
 pilot mut pc = 0
+-- fr_base[fp], kept at hand for the VM loop
+pilot mut fbase = 0
 
-pilot mut gl_t: List<int> = []
-pilot mut gl_i: List<int> = []
-pilot mut gl_f: List<num> = []
-pilot mut gl_def: List<int> = []
 pilot mut gl_fixed: List<int> = []
 pilot mut gl_name: List<int> = []
 
@@ -390,11 +400,12 @@ task ret_word(w: word) -> void { ret_v(T_WORD, str_new(w), 0.0) }
 task global_slot(name: int) -> int {
     pilot g = nm_glob[name]
     if g >= 0 { give back g }
-    pilot id = gl_t.length()
-    gl_t.push(T_NOBODY)
-    gl_i.push(0)
-    gl_f.push(0.0)
-    gl_def.push(0)
+    pilot id = gl_name.length()
+    if id >= GLOBALS_MAX {
+        c_fail("too many top-level names (the most is {GLOBALS_MAX})")
+        give back 0
+    }
+    vs_t[id + 1] = T_UNDEF
     gl_fixed.push(0)
     gl_name.push(name)
     gc_type_of.push(0 - 1)
@@ -403,10 +414,9 @@ task global_slot(name: int) -> int {
 }
 
 task global_set(g: int, t: int, i: int, f: num) -> void {
-    gl_t[g] = t
-    gl_i[g] = i
-    gl_f[g] = f
-    gl_def[g] = 1
+    vs_t[g + 1] = t
+    vs_i[g + 1] = i
+    vs_f[g + 1] = f
 }
 
 -- ── the VM's status and curses ───────────────────────────────────────────
@@ -3947,6 +3957,7 @@ task push_frame(clo: int, base: int, ret: int, kind: int, entry: int) -> bool {
     fr_ret[fp] = ret
     fr_pc[fp] = pc
     fr_host[fp] = kind
+    fbase = base
     pc = entry
     give back true
 }
@@ -4125,13 +4136,13 @@ task ns_member(ns: int, name: int) -> bool {
     mf_f = 0.0
     if mt_t[e] == 0 - 1 {
         pilot g = mt_i[e]
-        if gl_def[g] == 0 {
+        if vs_t[g + 1] == T_UNDEF {
             curse("{ns_name[ns]}::{nm_text[name]} is not set yet")
             give back false
         }
-        mf_t = gl_t[g]
-        mf_i = gl_i[g]
-        mf_f = gl_f[g]
+        mf_t = vs_t[g + 1]
+        mf_i = vs_i[g + 1]
+        mf_f = vs_f[g + 1]
         give back true
     }
     if mt_t[e] == 0 - 2 {
@@ -4838,6 +4849,7 @@ task do_return() -> void {
         mod_state[0 - clo - 2] = 2
     }
     fp -= 1
+    if fp >= 0 { fbase = fr_base[fp] }
     sp = ret
     push_v(rtag, rint, rnum)
     after_return(kind)
@@ -4881,12 +4893,12 @@ task vm_loop() -> int {
                 vs_f[b] = f
             }
             8 -> {
-                pilot q = fr_base[fp] + cd[pc]
+                pilot q = fbase + cd[pc]
                 pc += 1
                 push_v(vs_t[q], vs_i[q], vs_f[q])
             }
             9 -> {
-                pilot q = fr_base[fp] + cd[pc]
+                pilot q = fbase + cd[pc]
                 pc += 1
                 sp -= 1
                 vs_t[q] = vs_t[sp]
@@ -4896,10 +4908,10 @@ task vm_loop() -> int {
             10 -> {
                 pilot g = cd[pc]
                 pc += 1
-                if gl_def[g] == 0 {
+                if vs_t[g + 1] == T_UNDEF {
                     curse("Nobody named {nm_text[gl_name[g]]} exists. Not in this world line.")
                 } else {
-                    push_v(gl_t[g], gl_i[g], gl_f[g])
+                    push_v(vs_t[g + 1], vs_i[g + 1], vs_f[g + 1])
                 }
             }
             11 -> {
@@ -4933,7 +4945,7 @@ task vm_loop() -> int {
                 }
             }
             14 -> {
-                close_upvalues(fr_base[fp] + cd[pc])
+                close_upvalues(fbase + cd[pc])
                 pc += 1
             }
             15 -> {
@@ -5192,7 +5204,7 @@ task vm_loop() -> int {
                 }
             }
             61 -> {
-                pilot base = fr_base[fp]
+                pilot base = fbase
                 pilot it = base + cd[pc]
                 pilot idx = base + cd[pc + 1]
                 if iter_next(it, idx) { pc += 3 } else { pc = cd[pc + 2] }
@@ -5322,7 +5334,7 @@ task vm_loop() -> int {
                 push_v(vs_t[b], vs_i[b], vs_f[b])
             }
             85 -> {
-                pilot base = fr_base[fp]
+                pilot base = fbase
                 pilot n = base + cd[pc]
                 pilot cap = base + cd[pc + 1]
                 pc += 2
@@ -5334,7 +5346,7 @@ task vm_loop() -> int {
                 }
             }
             86 -> {
-                pilot base = fr_base[fp]
+                pilot base = fbase
                 pilot q = base + cd[pc]
                 pilot stp = cd[pc + 1]
                 pilot mut step = 1
@@ -5355,7 +5367,7 @@ task vm_loop() -> int {
                 }
             }
             87 -> {
-                pilot base = fr_base[fp]
+                pilot base = fbase
                 pilot a = base + cd[pc]
                 pilot b = base + cd[pc + 1]
                 pilot incl = cd[pc + 2]
@@ -5400,7 +5412,7 @@ task make_closure() -> void {
     ob_a[f] = proto
     ob_len[f] = nup
     pilot s = ob_start[f]
-    pilot base = fr_base[fp]
+    pilot base = fbase
     pilot enclosing = fr_clo[fp]
     for each k in 0..nup {
         pilot is_local = cd[pc]
@@ -5784,9 +5796,9 @@ task gc_collect() -> void {
     gc_runs += 1
     gc_work.clear()
     -- roots
-    for each q in 0..sp { gc_mark_value(vs_t[q], vs_i[q]) }
-    for each g in 0..gl_t.length() {
-        if gl_def[g] == 1 { gc_mark_value(gl_t[g], gl_i[g]) }
+    for each q in STACK0..sp { gc_mark_value(vs_t[q], vs_i[q]) }
+    for each g in 0..gl_name.length() {
+        if vs_t[g + 1] != T_UNDEF { gc_mark_value(vs_t[g + 1], vs_i[g + 1]) }
     }
     for each q in 0..open_upv.length() { gc_mark_value(T_UPV, open_upv[q]) }
     for each e in 0..mt_t.length() { gc_mark_value(mt_t[e], mt_i[e]) }
@@ -7796,13 +7808,14 @@ task fks_reset_state() -> void {
     gc_alloc = 0
     gc_wanted = false
     gc_threshold = 262144
-    sp = 0
+    if vs_t.length() < STACK0 {
+        vs_t = List::filled(T_UNDEF, STACK0 + 1024)
+        vs_i = List::filled(0, STACK0 + 1024)
+        vs_f = List::filled(0.0, STACK0 + 1024)
+    }
+    sp = STACK0
     fp = 0 - 1
     pc = 0
-    gl_t.clear()
-    gl_i.clear()
-    gl_f.clear()
-    gl_def.clear()
     gl_fixed.clear()
     gl_name.clear()
     vm_status = FKS_DONE
@@ -7897,7 +7910,7 @@ task builtin_doctrine(name: word, method: word) -> void {
 
 task prelude_method(tag: int, name: word, global_name: word) -> void {
     pilot g = global_slot(name_id(global_name))
-    mt_set(OWN_BUILTIN + tag, name_id(name), gl_t[g], gl_i[g])
+    mt_set(OWN_BUILTIN + tag, name_id(name), vs_t[g + 1], vs_i[g + 1])
 }
 
 -- drops every script, value and binding: a fresh VM
@@ -8017,12 +8030,12 @@ task fks_load(name: word, source: word) -> bool {
 task finish_run(st: int) -> int {
     if st == FKS_CURSED {
         set_error_from_vm()
-        sp = 0
+        sp = STACK0
         fp = 0 - 1
         open_upv.clear()
     }
     if st == FKS_DONE and fp >= 0 and fr_host[fp] != FR_HOST {
-        sp = 0
+        sp = STACK0
         fp = 0 - 1
     }
     give back st
@@ -8038,14 +8051,14 @@ task fks_run() -> int {
     pilot args = list_new(script_args.length())
     for each k in 0..script_args.length() { list_push_word(args, script_args[k]) }
     global_set(global_slot(N_ARGS), T_LIST, args, 0.0)
-    sp = 0
+    sp = STACK0
     fp = 0 - 1
     open_upv.clear()
     pilot entry = api_entry
     api_entry = 0 - 1
     if budget_steps > 0 { steps_left = budget_steps }
     stack_room(64)
-    push_frame(0 - 1, 0, 0, FR_NORMAL, entry)
+    push_frame(0 - 1, STACK0, STACK0, FR_NORMAL, entry)
     give back finish_run(vm_loop())
 }
 
@@ -8104,11 +8117,11 @@ task fks_call(task_name: word, argc: int) -> int {
         pa_f.clear()
         give back FKS_LOAD_ERROR
     }
-    sp = 0
+    sp = STACK0
     fp = 0 - 1
     open_upv.clear()
     pilot g = nm_glob[name_id(task_name)]
-    if g < 0 or gl_def[g] == 0 {
+    if g < 0 or vs_t[g + 1] == T_UNDEF {
         api_error = "the script has no task named {task_name}"
         pa_t.clear()
         pa_i.clear()
@@ -8116,22 +8129,22 @@ task fks_call(task_name: word, argc: int) -> int {
         give back FKS_LOAD_ERROR
     }
     stack_room(argc + 64)
-    push_v(gl_t[g], gl_i[g], gl_f[g])
+    push_v(vs_t[g + 1], vs_i[g + 1], vs_f[g + 1])
     for each k in 0..argc { push_v(pa_t[k], pa_i[k], pa_f[k]) }
     pa_t.clear()
     pa_i.clear()
     pa_f.clear()
     if budget_steps > 0 { steps_left = budget_steps }
     vm_status = ST_RUN
-    pilot t = vs_t[0]
+    pilot t = vs_t[STACK0]
     if t == T_FUNC {
-        if not call_func(vs_i[0], argc, 0, FR_HOST) { give back finish_run(FKS_CURSED) }
+        if not call_func(vs_i[STACK0], argc, STACK0, FR_HOST) { give back finish_run(FKS_CURSED) }
         give back finish_run(vm_loop())
     }
     if t == T_NATIVE {
-        call_native(vs_i[0], 1, argc, 0)
+        call_native(vs_i[STACK0], STACK0 + 1, argc, STACK0)
         if vm_status == ST_RUN {
-            sp = 0
+            sp = STACK0
             vm_status = FKS_DONE
         }
         give back finish_run(vm_status)
@@ -8219,8 +8232,8 @@ task fks_result_json() -> word { give back json_text(rt, ri, rf, 0) }
 
 task fks_global_json(name: word) -> word {
     pilot g = nm_glob[name_id(name)]
-    if g < 0 or gl_def[g] == 0 { give back "null" }
-    give back json_text(gl_t[g], gl_i[g], gl_f[g], 0)
+    if g < 0 or vs_t[g + 1] == T_UNDEF { give back "null" }
+    give back json_text(vs_t[g + 1], vs_i[g + 1], vs_f[g + 1], 0)
 }
 
 task fks_set_global_json(name: word, w: word) -> bool {
