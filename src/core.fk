@@ -498,17 +498,21 @@ pilot mut cd_line: List<int> = []
 -- what the VM runs: a copy of cd, made when a unit is done
 pilot mut cd_m = 0
 pilot mut cd_room = 0
+-- how much of cd is in cd_m: a unit that failed to compile leaves code in cd
+-- that was never copied
+pilot mut cd_synced = 0
 task code(at: int) -> int { give back ffi::read_i64(cd_m + (at << 3)) }
 task code_set(at: int, v: int) -> void { ffi::write_i64(cd_m + (at << 3), v) }
-task code_sync(from: int) -> void {
+task code_sync() -> void {
     pilot n = cd.length()
     if n > cd_room {
         pilot mut room = cd_room * 2
         if room < n { room = n + 1024 }
-        cd_m = block_grow(cd_m, from << 3, room << 3)
+        cd_m = block_grow(cd_m, cd_synced << 3, room << 3)
         cd_room = room
     }
-    for each k in from..n { code_set(k, cd[k]) }
+    for each k in cd_synced..n { code_set(k, cd[k]) }
+    cd_synced = n
 }
 pilot mut cd_file: List<int> = []
 
@@ -6400,7 +6404,7 @@ task fuse_unit(from: int, first_proto: int) -> void {
     for each p in first_proto..pr_entry.length() {
         if pr_entry[p] >= from { pr_entry[p] = fz_map[pr_entry[p] - from] }
     }
-    code_sync(from)
+    code_sync()
     -- no frame can push more than the unit has code for
     if n > stack_need { stack_need = n }
     stack_room(stack_need)
@@ -8989,6 +8993,7 @@ task fks_reset_state() -> void {
     budget_depth = 10000
     budget_cells = 0
     cd.clear()
+    cd_synced = 0
     cd_line.clear()
     cd_file.clear()
     sf_name.clear()
