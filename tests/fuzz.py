@@ -417,18 +417,23 @@ def main():
         with open(path, 'w') as f:
             f.write(Gen(seed).program())
         a, b = run(ref, path), run(new, path)
-        # a script that grows without end proves nothing about the new build
-        runaway = a[0] == 'timeout' or a[0] < 0
-        same = runaway or a == b
-        if same:
+        if a == b:
             os.unlink(path)
-        return seed, same, a, b
+            return seed, 'same', a, b
+        # a reference that ran out of time or memory says nothing about the new
+        # build: counted apart, and the script is kept
+        if a[0] == 'timeout' or a[0] < 0:
+            return seed, 'inconclusive', a, b
+        return seed, 'differs', a, b
 
-    bad = clean = 0
+    bad = clean = inconclusive = 0
     with ThreadPoolExecutor(os.cpu_count() or 2) as pool:
-        for seed, same, a, b in pool.map(one, range(first, first + count)):
+        for seed, verdict, a, b in pool.map(one, range(first, first + count)):
             clean += a[0] == 0
-            if not same:
+            if verdict == 'inconclusive':
+                inconclusive += 1
+                print('seed %d is inconclusive: the reference ended with %s, the new build with %s' % (seed, a[0], b[0]))
+            if verdict == 'differs':
                 bad += 1
                 if bad <= 10:
                     print('seed %d differs: exit %s vs %s' % (seed, a[0], b[0]))
@@ -437,7 +442,8 @@ def main():
                         if x != y:
                             print('   ref: %s\n   new: %s' % (x[:150].decode(errors='replace'), y[:150].decode(errors='replace')))
                             break
-    print('%d scripts, %d ran to the end, %d differ%s' % (count, clean, bad, (' (kept in %s)' % keep) if bad else ''))
+    print('%d scripts, %d ran to the end, %d differ, %d inconclusive%s' % (
+        count, clean, bad, inconclusive, (' (kept in %s)' % keep) if bad or inconclusive else ''))
     return 1 if bad else 0
 
 
