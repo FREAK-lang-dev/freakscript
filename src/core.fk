@@ -461,13 +461,16 @@ task ret_bool(b: bool) -> void {
 }
 task ret_word(w: word) -> void { ret_v(T_WORD, str_new(w), 0.0) }
 
+-- The slot of a top-level name, made on first use. When there is no room the
+-- answer is GLOBALS_MAX: a spare cell no name owns, always T_UNDEF, so a
+-- refused name never lands on somebody else's.
 task global_slot(name: int) -> int {
     pilot g = nm_glob[name]
     if g >= 0 { give back g }
     pilot id = gl_name.length()
     if id >= GLOBALS_MAX {
         c_fail("too many top-level names (the most is {GLOBALS_MAX})")
-        give back 0
+        give back GLOBALS_MAX
     }
     vs_t_set(id + 1, T_UNDEF)
     gl_fixed.push(0)
@@ -478,6 +481,7 @@ task global_slot(name: int) -> int {
 }
 
 task global_set(g: int, t: int, i: int, f: num) -> void {
+    if g >= GLOBALS_MAX { give back }
     vs_t_set(g + 1, t)
     if t == T_NUM { vs_f_set(g + 1, f) } else { vs_i_set(g + 1, i) }
 }
@@ -2198,7 +2202,7 @@ task name_ref(allow_assign: bool) -> void {
             }
         } else {
             is_fixed = gc_fixed_names.contains(name)
-            ann = gc_type_of[idx]
+            if idx < GLOBALS_MAX { ann = gc_type_of[idx] }
         }
         if is_fixed {
             c_fail("'{w}' is fixed. This binding was sworn to silence.")
@@ -2764,7 +2768,7 @@ task pilot_decl() -> void {
         pilot g = top_slot(name)
         emit1(OP_SET_GLOBAL, g)
         if fixed_ { gc_fixed_names.push(name) }
-        gc_type_of[g] = td
+        if g < GLOBALS_MAX { gc_type_of[g] = td }
         if fore { c_warnings.push("foreshadow at top level is never checked: {w}") }
     } else {
         add_local(name)
@@ -6885,9 +6889,12 @@ task start_module(mi: int, source: word) -> void {
     c_prefix = mod_path[mi] + "::"
     copy_tokens_for_names(source)
     pilot entry = compile_unit(mod_path[mi] + ".fks", source, false)
-    for each q in 0..c_modnames.length() {
-        pilot nm = c_modnames[q]
-        mt_set(OWN_NS + ns, nm, 0 - 1, top_slot(nm))
+    -- a module that failed to compile publishes nothing
+    if entry >= 0 {
+        for each q in 0..c_modnames.length() {
+            pilot nm = c_modnames[q]
+            mt_set(OWN_NS + ns, nm, 0 - 1, top_slot(nm))
+        }
     }
     c_prefix = saved_prefix
     c_modnames.clear()
@@ -9089,6 +9096,9 @@ task fks_reset() -> void {
     N_MAIN = name_id("main")
     N_ARGS = name_id("__args")
     N_TMP = name_id(" tmp")
+    -- fks_run sets the args, so their slot must exist before scripts fill up
+    vs_t_set(GLOBALS_MAX + 1, T_UNDEF)
+    global_slot(N_ARGS)
     std_install()
     builtin_doctrine("Add", "add")
     builtin_doctrine("Sub", "sub")
@@ -9124,6 +9134,14 @@ task ensure_ready() -> void {
     if not api_ready { fks_reset() }
 }
 
+-- the slot for a name the host sets, or -1 with fks_error() set
+task global_room(name: word) -> int {
+    pilot g = global_slot(name_id(name))
+    if g < GLOBALS_MAX { give back g }
+    api_error = "no room for {name}: a VM holds at most {GLOBALS_MAX} top-level names"
+    give back 0 - 1
+}
+
 -- limits per run; 0 = no limit
 task fks_set_budget(steps: int, memory_cells: int, depth: int) -> void {
     ensure_ready()
@@ -9144,12 +9162,14 @@ task fks_grant_all() -> void {
     fks_grant("random")
 }
 
--- a task scripts can call that the host answers: ns::name, or name if ns is ""
+-- a task scripts can call that the host answers: ns::name, or name if ns is
+-- "". With no room for another top-level name it only sets fks_error().
 task fks_host_task(ns: word, name: word, arity: int) -> void {
     ensure_ready()
     if ns == "" {
-        pilot n = native_new(name, 0, arity, 1)
-        global_set(global_slot(name_id(name)), T_NATIVE, n, 0.0)
+        pilot g = global_room(name)
+        if g < 0 { give back }
+        global_set(g, T_NATIVE, native_new(name, 0, arity, 1), 0.0)
         give back
     }
     pilot k = ns_new(ns, "")
@@ -9408,7 +9428,9 @@ task fks_set_global_json(name: word, w: word) -> bool {
     ensure_ready()
     if not json_parse_push(w) { give back false }
     sp -= 1
-    global_set(global_slot(name_id(name)), vs_t(sp), vs_i(sp), vs_f(sp))
+    pilot g = global_room(name)
+    if g < 0 { give back false }
+    global_set(g, vs_t(sp), vs_i(sp), vs_f(sp))
     give back true
 }
 
