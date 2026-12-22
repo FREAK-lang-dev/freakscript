@@ -1,0 +1,10 @@
+pilot xs = []
+for each i in 0..200000 { xs.push(i * 2) }
+pilot mut s = 0
+for each v in xs { s += v }
+pilot m = {}
+for each i in 0..50000 { m["k{i}"] = i }
+pilot mut t = 0
+for each i in 0..50000 { t += m["k{i}"] }
+say s
+say t

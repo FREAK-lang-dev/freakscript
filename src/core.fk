@@ -35,6 +35,8 @@ fixed pilot T_DOCTRINE = 19
 -- internal tags, never seen by scripts
 fixed pilot T_UPV = 30
 fixed pilot T_TOMB = 31
+-- the tag of a global nobody has set yet
+fixed pilot T_UNDEF = 32
 
 -- ── run statuses (public) ─────────────────────────────────────────────────
 fixed pilot FKS_DONE = 0
@@ -140,7 +142,8 @@ pilot mut nm_ns: List<int> = []
 task word_hash(w: word) -> int {
     pilot mut h = 5381
     pilot n = w.byte_length()
-    for each i in 0..n { h = (h * 33 + w.byte_at(i)) % 2147483647 }
+    -- 44 bits, so h * 33 + 255 never leaves an int
+    for each i in 0..n { h = (h * 33 + w.byte_at(i)) & 17592186044415 }
     give back h
 }
 
@@ -182,6 +185,8 @@ pilot mut st_text: List<word> = []
 -- 1 = permanent (a constant), never collected
 pilot mut st_perm: List<int> = []
 pilot mut st_mark: List<int> = []
+-- the hash of a word used as a map key, -1 until one is needed
+pilot mut st_hash: List<int> = []
 pilot mut st_free: List<int> = []
 pilot mut st_live = 0
 
@@ -191,11 +196,13 @@ task str_new(w: word) -> int {
         pilot id = st_free.pop()
         st_text[id] = w
         st_perm[id] = 0
+        st_hash[id] = 0 - 1
         give back id
     }
     st_text.push(w)
     st_perm.push(0)
     st_mark.push(0)
+    st_hash.push(0 - 1)
     give back st_text.length() - 1
 }
 
@@ -248,33 +255,78 @@ task word_bytes(w: word, a: int, len: int) -> word {
 }
 
 -- ── the heap: objects and the arena ──────────────────────────────────────
-pilot mut ob_kind: List<int> = []
-pilot mut ob_a: List<int> = []
-pilot mut ob_b: List<int> = []
-pilot mut ob_c: List<int> = []
-pilot mut ob_start: List<int> = []
-pilot mut ob_len: List<int> = []
-pilot mut ob_cap: List<int> = []
-pilot mut ob_mark: List<int> = []
-pilot mut ob_free: List<int> = []
-pilot mut ob_live = 0
+-- The VM's own memory. Lists check every access, which costs more than the
+-- work itself in an interpreter loop, so the heap, the value file, the frames
+-- and the bytecode live in raw blocks (std::ffi). Everything that touches them
+-- goes through the small tasks here. The indices come from the compiler, from
+-- ob_new, or from a check against ob_len; scripts never supply one unchecked.
+--
+-- A cell is 16 bytes: the tag, then the payload. The payload of a T_NUM is the
+-- num itself; every other tag keeps an int there (a value, or an object id).
+extern [C] {
+    task memcpy(to: *mut c_void, from: *const c_void, bytes: usize) -> *mut c_void
+}
 
-pilot mut ar_t: List<int> = []
-pilot mut ar_i: List<int> = []
-pilot mut ar_f: List<num> = []
+task block_grow(m: int, used: int, bytes: int) -> int {
+    pilot fresh = ffi::alloc(bytes)
+    if fresh == 0 { panic("FreakScript is out of memory") }
+    if used > 0 { memcpy(fresh, m, used) }
+    if m != 0 { ffi::free(m) }
+    give back fresh
+}
+
+-- objects: eight ints each
+pilot mut ob_m = 0
+pilot mut ob_count = 0
+pilot mut ob_room = 0
+-- the first free object id; each free one names the next in ob_a (-1 = none)
+pilot mut ob_free = 0 - 1
+pilot mut ob_live = 0
+task ob_kind(id: int) -> int { give back ffi::read_i64(ob_m + (id << 6)) }
+task ob_kind_set(id: int, v: int) -> void { ffi::write_i64(ob_m + (id << 6), v) }
+task ob_a(id: int) -> int { give back ffi::read_i64(ob_m + (id << 6) + 8) }
+task ob_a_set(id: int, v: int) -> void { ffi::write_i64(ob_m + (id << 6) + 8, v) }
+task ob_b(id: int) -> int { give back ffi::read_i64(ob_m + (id << 6) + 16) }
+task ob_b_set(id: int, v: int) -> void { ffi::write_i64(ob_m + (id << 6) + 16, v) }
+task ob_c(id: int) -> int { give back ffi::read_i64(ob_m + (id << 6) + 24) }
+task ob_c_set(id: int, v: int) -> void { ffi::write_i64(ob_m + (id << 6) + 24, v) }
+task ob_start(id: int) -> int { give back ffi::read_i64(ob_m + (id << 6) + 32) }
+task ob_start_set(id: int, v: int) -> void { ffi::write_i64(ob_m + (id << 6) + 32, v) }
+task ob_len(id: int) -> int { give back ffi::read_i64(ob_m + (id << 6) + 40) }
+task ob_len_set(id: int, v: int) -> void { ffi::write_i64(ob_m + (id << 6) + 40, v) }
+task ob_cap(id: int) -> int { give back ffi::read_i64(ob_m + (id << 6) + 48) }
+task ob_cap_set(id: int, v: int) -> void { ffi::write_i64(ob_m + (id << 6) + 48, v) }
+task ob_mark(id: int) -> int { give back ffi::read_i64(ob_m + (id << 6) + 56) }
+task ob_mark_set(id: int, v: int) -> void { ffi::write_i64(ob_m + (id << 6) + 56, v) }
+-- the arena: the cells that lists, maps, shapes and closures own
+pilot mut ar_m = 0
+pilot mut ar_p = 8
+pilot mut ar_len = 0
+pilot mut ar_room = 0
+task ar_t(q: int) -> int { give back ffi::read_i64(ar_m + (q << 4)) }
+task ar_i(q: int) -> int { give back ffi::read_i64(ar_p + (q << 4)) }
+task ar_f(q: int) -> num { give back ffi::read_f64(ar_p + (q << 4)) }
+task ar_t_set(q: int, v: int) -> void { ffi::write_i64(ar_m + (q << 4), v) }
+task ar_i_set(q: int, v: int) -> void { ffi::write_i64(ar_p + (q << 4), v) }
+task ar_f_set(q: int, v: num) -> void { ffi::write_f64(ar_p + (q << 4), v) }
 -- arena slots handed out since the last collection
 pilot mut gc_alloc = 0
 pilot mut gc_wanted = false
 pilot mut gc_threshold = 262144
 
--- A block of n slots at the end of the arena, filled with nobody.
+-- A block of n slots at the end of the arena. Memory past ar_len is zero,
+-- which reads as nobody.
 task ar_alloc(n: int) -> int {
-    pilot start = ar_t.length()
-    for each k in 0..n {
-        ar_t.push(T_NOBODY)
-        ar_i.push(0)
-        ar_f.push(0.0)
+    pilot start = ar_len
+    if start + n > ar_room {
+        pilot mut room = ar_room * 2
+        if room < 4096 { room = 4096 }
+        if room < start + n { room = start + n }
+        ar_m = block_grow(ar_m, ar_len << 4, room << 4)
+        ar_p = ar_m + 8
+        ar_room = room
     }
+    ar_len = start + n
     gc_alloc += n
     if gc_alloc > gc_threshold { gc_wanted = true }
     give back start
@@ -283,65 +335,82 @@ task ar_alloc(n: int) -> int {
 task ob_new(kind: int, cap: int) -> int {
     pilot start = ar_alloc(cap)
     ob_live += 1
-    if ob_free.length() > 0 {
-        pilot id = ob_free.pop()
-        ob_kind[id] = kind
-        ob_a[id] = 0
-        ob_b[id] = 0
-        ob_c[id] = 0
-        ob_start[id] = start
-        ob_len[id] = 0
-        ob_cap[id] = cap
-        give back id
+    pilot mut id = ob_free
+    if id >= 0 {
+        ob_free = ob_a(id)
+    } else {
+        id = ob_count
+        if id >= ob_room {
+            pilot mut room = ob_room * 2
+            if room < 1024 { room = 1024 }
+            ob_m = block_grow(ob_m, ob_count << 6, room << 6)
+            ob_room = room
+        }
+        ob_count += 1
+        ob_mark_set(id, 0)
     }
-    ob_kind.push(kind)
-    ob_a.push(0)
-    ob_b.push(0)
-    ob_c.push(0)
-    ob_start.push(start)
-    ob_len.push(0)
-    ob_cap.push(cap)
-    ob_mark.push(0)
-    give back ob_kind.length() - 1
+    ob_kind_set(id, kind)
+    ob_a_set(id, 0)
+    ob_b_set(id, 0)
+    ob_c_set(id, 0)
+    ob_start_set(id, start)
+    ob_len_set(id, 0)
+    ob_cap_set(id, cap)
+    give back id
 }
 
 -- Makes room for at least need slots in an object's block (lists, maps).
 task ob_reserve(id: int, need: int) -> void {
-    if need <= ob_cap[id] { give back }
-    pilot mut cap = ob_cap[id] * 2
+    if need <= ob_cap(id) { give back }
+    pilot mut cap = ob_cap(id) * 2
     if cap < 4 { cap = 4 }
     if cap < need { cap = need }
-    pilot old = ob_start[id]
-    pilot used = ob_len[id]
+    pilot old = ob_start(id)
+    pilot used = ob_len(id)
     pilot start = ar_alloc(cap)
-    for each k in 0..used {
-        ar_t[start + k] = ar_t[old + k]
-        ar_i[start + k] = ar_i[old + k]
-        ar_f[start + k] = ar_f[old + k]
-    }
-    ob_start[id] = start
-    ob_cap[id] = cap
+    if used > 0 { memcpy(ar_m + (start << 4), ar_m + (old << 4), used << 4) }
+    ob_start_set(id, start)
+    ob_cap_set(id, cap)
 }
 
 -- ── the value stack, frames, globals ─────────────────────────────────────
-pilot mut vs_t: List<int> = []
-pilot mut vs_i: List<int> = []
-pilot mut vs_f: List<num> = []
+-- One value file holds every operand the fused instructions can name:
+--   vs[0]                       unused (operand 0 means "the stack top")
+--   vs[1 .. GLOBALS_MAX]        global g lives at g + 1
+--   vs[CONST0 .. STACK0 - 1]    constant k lives at CONST0 + k (the first ones)
+--   vs[STACK0 ..]               the stack
+fixed pilot GLOBALS_MAX = 16382
+fixed pilot CONST0 = 16384
+fixed pilot STACK0 = 32768
+pilot mut vs_m = 0
+pilot mut vs_p = 8
+pilot mut vs_len = 0
+task vs_t(q: int) -> int { give back ffi::read_i64(vs_m + (q << 4)) }
+task vs_i(q: int) -> int { give back ffi::read_i64(vs_p + (q << 4)) }
+task vs_f(q: int) -> num { give back ffi::read_f64(vs_p + (q << 4)) }
+task vs_t_set(q: int, v: int) -> void { ffi::write_i64(vs_m + (q << 4), v) }
+task vs_i_set(q: int, v: int) -> void { ffi::write_i64(vs_p + (q << 4), v) }
+task vs_f_set(q: int, v: num) -> void { ffi::write_f64(vs_p + (q << 4), v) }
 pilot mut sp = 0
 
-pilot mut fr_clo: List<int> = []
-pilot mut fr_base: List<int> = []
-pilot mut fr_ret: List<int> = []
-pilot mut fr_pc: List<int> = []
--- 1 = a frame the host started with fks_call: returning from it stops the VM
-pilot mut fr_host: List<int> = []
+-- frames: eight ints each. fr_host is the frame's kind (FR_*).
+pilot mut fr_m = 0
+pilot mut fr_room = 0
+task fr_clo(id: int) -> int { give back ffi::read_i64(fr_m + (id << 6)) }
+task fr_clo_set(id: int, v: int) -> void { ffi::write_i64(fr_m + (id << 6), v) }
+task fr_base(id: int) -> int { give back ffi::read_i64(fr_m + (id << 6) + 8) }
+task fr_base_set(id: int, v: int) -> void { ffi::write_i64(fr_m + (id << 6) + 8, v) }
+task fr_ret(id: int) -> int { give back ffi::read_i64(fr_m + (id << 6) + 16) }
+task fr_ret_set(id: int, v: int) -> void { ffi::write_i64(fr_m + (id << 6) + 16, v) }
+task fr_pc(id: int) -> int { give back ffi::read_i64(fr_m + (id << 6) + 24) }
+task fr_pc_set(id: int, v: int) -> void { ffi::write_i64(fr_m + (id << 6) + 24, v) }
+task fr_host(id: int) -> int { give back ffi::read_i64(fr_m + (id << 6) + 32) }
+task fr_host_set(id: int, v: int) -> void { ffi::write_i64(fr_m + (id << 6) + 32, v) }
 pilot mut fp = 0
 pilot mut pc = 0
+-- fr_base(fp), kept at hand for the VM loop
+pilot mut fbase = 0
 
-pilot mut gl_t: List<int> = []
-pilot mut gl_i: List<int> = []
-pilot mut gl_f: List<num> = []
-pilot mut gl_def: List<int> = []
 pilot mut gl_fixed: List<int> = []
 pilot mut gl_name: List<int> = []
 
@@ -350,19 +419,24 @@ pilot mut rt = 0
 pilot mut ri = 0
 pilot mut rf: num = 0.0
 
+-- the most a frame can push, and the sp up to which there is room for it
+pilot mut stack_need = 256
+pilot mut stack_safe = 0
 task stack_room(n: int) -> void {
-    repeat while vs_t.length() < sp + n + 16 {
-        vs_t.push(0)
-        vs_i.push(0)
-        vs_f.push(0.0)
+    if vs_len < sp + n + 16 {
+        pilot mut room = vs_len * 2
+        if room < sp + n + 16 { room = sp + n + 16 }
+        vs_m = block_grow(vs_m, vs_len << 4, room << 4)
+        vs_p = vs_m + 8
+        vs_len = room
     }
+    stack_safe = vs_len - stack_need - 16
 }
 
 task push_v(t: int, i: int, f: num) -> void {
-    if sp + 4 >= vs_t.length() { stack_room(256) }
-    vs_t[sp] = t
-    vs_i[sp] = i
-    vs_f[sp] = f
+    if sp + 4 >= vs_len { stack_room(256) }
+    vs_t_set(sp, t)
+    if t == T_NUM { vs_f_set(sp, f) } else { vs_i_set(sp, i) }
     sp += 1
 }
 
@@ -387,14 +461,18 @@ task ret_bool(b: bool) -> void {
 }
 task ret_word(w: word) -> void { ret_v(T_WORD, str_new(w), 0.0) }
 
+-- The slot of a top-level name, made on first use. When there is no room the
+-- answer is GLOBALS_MAX: a spare cell no name owns, always T_UNDEF, so a
+-- refused name never lands on somebody else's.
 task global_slot(name: int) -> int {
     pilot g = nm_glob[name]
     if g >= 0 { give back g }
-    pilot id = gl_t.length()
-    gl_t.push(T_NOBODY)
-    gl_i.push(0)
-    gl_f.push(0.0)
-    gl_def.push(0)
+    pilot id = gl_name.length()
+    if id >= GLOBALS_MAX {
+        c_fail("too many top-level names (the most is {GLOBALS_MAX})")
+        give back GLOBALS_MAX
+    }
+    vs_t_set(id + 1, T_UNDEF)
     gl_fixed.push(0)
     gl_name.push(name)
     gc_type_of.push(0 - 1)
@@ -403,10 +481,9 @@ task global_slot(name: int) -> int {
 }
 
 task global_set(g: int, t: int, i: int, f: num) -> void {
-    gl_t[g] = t
-    gl_i[g] = i
-    gl_f[g] = f
-    gl_def[g] = 1
+    if g >= GLOBALS_MAX { give back }
+    vs_t_set(g + 1, t)
+    if t == T_NUM { vs_f_set(g + 1, f) } else { vs_i_set(g + 1, i) }
 }
 
 -- ── the VM's status and curses ───────────────────────────────────────────
@@ -422,6 +499,25 @@ pilot mut cur_line = 0
 
 pilot mut cd: List<int> = []
 pilot mut cd_line: List<int> = []
+-- what the VM runs: a copy of cd, made when a unit is done
+pilot mut cd_m = 0
+pilot mut cd_room = 0
+-- how much of cd is in cd_m: a unit that failed to compile leaves code in cd
+-- that was never copied
+pilot mut cd_synced = 0
+task code(at: int) -> int { give back ffi::read_i64(cd_m + (at << 3)) }
+task code_set(at: int, v: int) -> void { ffi::write_i64(cd_m + (at << 3), v) }
+task code_sync() -> void {
+    pilot n = cd.length()
+    if n > cd_room {
+        pilot mut room = cd_room * 2
+        if room < n { room = n + 1024 }
+        cd_m = block_grow(cd_m, cd_synced << 3, room << 3)
+        cd_room = room
+    }
+    for each k in cd_synced..n { code_set(k, cd[k]) }
+    cd_synced = n
+}
 pilot mut cd_file: List<int> = []
 
 -- file names of loaded scripts (by index)
@@ -442,20 +538,19 @@ task curse(msg: word) -> void {
 
 -- ── object helpers ───────────────────────────────────────────────────────
 task slot_set(at: int, t: int, i: int, f: num) -> void {
-    ar_t[at] = t
-    ar_i[at] = i
-    ar_f[at] = f
+    ar_t_set(at, t)
+    if t == T_NUM { ar_f_set(at, f) } else { ar_i_set(at, i) }
 }
 
 -- A new list holding the n values on top of the stack (they stay there).
 task list_from_stack(n: int) -> int {
     pilot id = ob_new(T_LIST, n)
-    pilot s = ob_start[id]
+    pilot s = ob_start(id)
     for each k in 0..n {
         pilot from = sp - n + k
-        slot_set(s + k, vs_t[from], vs_i[from], vs_f[from])
+        slot_set(s + k, vs_t(from), vs_i(from), vs_f(from))
     }
-    ob_len[id] = n
+    ob_len_set(id, n)
     give back id
 }
 
@@ -464,23 +559,23 @@ task list_new(cap: int) -> int {
 }
 
 task list_push(id: int, t: int, i: int, f: num) -> void {
-    ob_reserve(id, ob_len[id] + 1)
-    slot_set(ob_start[id] + ob_len[id], t, i, f)
-    ob_len[id] += 1
+    ob_reserve(id, ob_len(id) + 1)
+    slot_set(ob_start(id) + ob_len(id), t, i, f)
+    ob_len_set(id, ob_len(id) + 1)
 }
 
 task list_push_word(id: int, w: word) -> void { list_push(id, T_WORD, str_new(w), 0.0) }
 
 task tuple_new(n: int) -> int {
     pilot id = ob_new(T_TUPLE, n)
-    ob_len[id] = n
+    ob_len_set(id, n)
     give back id
 }
 
 task box_new(tag: int, t: int, i: int, f: num) -> int {
     pilot id = ob_new(tag, 1)
-    ob_len[id] = 1
-    slot_set(ob_start[id], t, i, f)
+    ob_len_set(id, 1)
+    slot_set(ob_start(id), t, i, f)
     give back id
 }
 
@@ -490,7 +585,13 @@ task box_new(tag: int, t: int, i: int, f: num) -> int {
 -- (ob_a = start, ob_b = capacity) holds entry index + 1, 0 = empty.
 
 task key_hash(t: int, i: int) -> int {
-    if t == T_WORD { give back word_hash(st_text[i]) }
+    if t == T_WORD {
+        pilot known = st_hash[i]
+        if known >= 0 { give back known }
+        pilot h = word_hash(st_text[i])
+        st_hash[i] = h
+        give back h
+    }
     if t == T_INT {
         pilot mut h = i % 2147483647
         if h < 0 { h = 0 - h }
@@ -514,24 +615,24 @@ task map_new(cap: int) -> int {
     pilot mut c = 8
     repeat while c < cap * 2 { c = c * 2 }
     pilot id = ob_new(T_MAP, cap * 2)
-    ob_a[id] = ar_alloc(c)
-    ob_b[id] = c
-    for each k in 0..c { ar_i[ob_a[id] + k] = 0 }
+    ob_a_set(id, ar_alloc(c))
+    ob_b_set(id, c)
+    for each k in 0..c { ar_i_set(ob_a(id) + k, 0) }
     give back id
 }
 
 -- Entry index of a key, or -1.
 task map_find(id: int, t: int, i: int) -> int {
-    pilot cap = ob_b[id]
-    pilot idx = ob_a[id]
-    pilot es = ob_start[id]
+    pilot cap = ob_b(id)
+    pilot idx = ob_a(id)
+    pilot es = ob_start(id)
     pilot mut s = key_hash(t, i) % cap
     pilot mut probes = 0
     repeat while probes < cap {
-        pilot e = ar_i[idx + s]
+        pilot e = ar_i(idx + s)
         if e == 0 { give back 0 - 1 }
         pilot ek = es + (e - 1) * 2
-        if ar_t[ek] != T_TOMB and key_eq(ar_t[ek], ar_i[ek], t, i) { give back e - 1 }
+        if ar_t(ek) != T_TOMB and key_eq(ar_t(ek), ar_i(ek), t, i) { give back e - 1 }
         s = (s + 1) % cap
         probes += 1
     }
@@ -540,64 +641,64 @@ task map_find(id: int, t: int, i: int) -> int {
 
 task map_rebuild(id: int, want: int) -> void {
     -- compact live entries into a fresh block and a fresh index
-    pilot old = ob_start[id]
-    pilot used = ob_len[id]
+    pilot old = ob_start(id)
+    pilot used = ob_len(id)
     pilot mut cap = 8
     repeat while cap < want * 2 + 2 { cap = cap * 2 }
     pilot nb = ar_alloc(want * 2 + 2)
     pilot mut n = 0
     for each e in 0..used {
         pilot k = old + e * 2
-        if ar_t[k] != T_TOMB {
-            slot_set(nb + n * 2, ar_t[k], ar_i[k], ar_f[k])
-            slot_set(nb + n * 2 + 1, ar_t[k + 1], ar_i[k + 1], ar_f[k + 1])
+        if ar_t(k) != T_TOMB {
+            slot_set(nb + n * 2, ar_t(k), ar_i(k), ar_f(k))
+            slot_set(nb + n * 2 + 1, ar_t(k + 1), ar_i(k + 1), ar_f(k + 1))
             n += 1
         }
     }
-    ob_start[id] = nb
-    ob_cap[id] = want * 2 + 2
-    ob_len[id] = n
-    ob_c[id] = n
+    ob_start_set(id, nb)
+    ob_cap_set(id, want * 2 + 2)
+    ob_len_set(id, n)
+    ob_c_set(id, n)
     pilot idx = ar_alloc(cap)
-    for each k in 0..cap { ar_i[idx + k] = 0 }
-    ob_a[id] = idx
-    ob_b[id] = cap
+    for each k in 0..cap { ar_i_set(idx + k, 0) }
+    ob_a_set(id, idx)
+    ob_b_set(id, cap)
     for each e in 0..n {
         pilot k = nb + e * 2
-        pilot mut s = key_hash(ar_t[k], ar_i[k]) % cap
-        repeat while ar_i[idx + s] != 0 { s = (s + 1) % cap }
-        ar_i[idx + s] = e + 1
+        pilot mut s = key_hash(ar_t(k), ar_i(k)) % cap
+        repeat while ar_i(idx + s) != 0 { s = (s + 1) % cap }
+        ar_i_set(idx + s, e + 1)
     }
 }
 
 task map_set(id: int, kt: int, ki: int, kf: num, t: int, i: int, f: num) -> void {
     pilot e = map_find(id, kt, ki)
     if e >= 0 {
-        slot_set(ob_start[id] + e * 2 + 1, t, i, f)
+        slot_set(ob_start(id) + e * 2 + 1, t, i, f)
         give back
     }
-    if (ob_len[id] + 1) * 2 > ob_cap[id] or (ob_len[id] + 1) * 2 > ob_b[id] {
-        map_rebuild(id, ob_c[id] * 2 + 4)
+    if (ob_len(id) + 1) * 2 > ob_cap(id) or (ob_len(id) + 1) * 2 > ob_b(id) {
+        map_rebuild(id, ob_c(id) * 2 + 4)
     }
-    pilot n = ob_len[id]
-    pilot es = ob_start[id]
+    pilot n = ob_len(id)
+    pilot es = ob_start(id)
     slot_set(es + n * 2, kt, ki, kf)
     slot_set(es + n * 2 + 1, t, i, f)
-    ob_len[id] = n + 1
-    ob_c[id] += 1
-    pilot cap = ob_b[id]
-    pilot idx = ob_a[id]
+    ob_len_set(id, n + 1)
+    ob_c_set(id, ob_c(id) + 1)
+    pilot cap = ob_b(id)
+    pilot idx = ob_a(id)
     pilot mut s = key_hash(kt, ki) % cap
-    repeat while ar_i[idx + s] != 0 { s = (s + 1) % cap }
-    ar_i[idx + s] = n + 1
+    repeat while ar_i(idx + s) != 0 { s = (s + 1) % cap }
+    ar_i_set(idx + s, n + 1)
 }
 
 task map_remove(id: int, t: int, i: int) -> int {
     pilot e = map_find(id, t, i)
     if e < 0 { give back 0 - 1 }
-    pilot k = ob_start[id] + e * 2
-    ar_t[k] = T_TOMB
-    ob_c[id] -= 1
+    pilot k = ob_start(id) + e * 2
+    ar_t_set(k, T_TOMB)
+    ob_c_set(id, ob_c(id) - 1)
     give back e
 }
 
@@ -636,27 +737,27 @@ task show_into(b: ByteBuffer, t: int, i: int, f: num, quoted: bool, depth: int) 
     }
     else if t == T_LIST or t == T_TUPLE {
         if t == T_LIST { b.write_byte(91) } else { b.write_byte(40) }
-        pilot s = ob_start[i]
-        pilot n = ob_len[i]
+        pilot s = ob_start(i)
+        pilot n = ob_len(i)
         for each k in 0..n {
             if k > 0 { b.write_word(", ") }
-            show_into(b, ar_t[s + k], ar_i[s + k], ar_f[s + k], true, depth + 1)
+            show_into(b, ar_t(s + k), ar_i(s + k), ar_f(s + k), true, depth + 1)
         }
         if t == T_TUPLE and n == 1 { b.write_byte(44) }
         if t == T_LIST { b.write_byte(93) } else { b.write_byte(41) }
     }
     else if t == T_MAP {
         b.write_byte(123)
-        pilot s = ob_start[i]
+        pilot s = ob_start(i)
         pilot mut firstk = true
-        for each e in 0..ob_len[i] {
+        for each e in 0..ob_len(i) {
             pilot k = s + e * 2
-            if ar_t[k] != T_TOMB {
+            if ar_t(k) != T_TOMB {
                 if not firstk { b.write_word(", ") }
                 firstk = false
-                show_into(b, ar_t[k], ar_i[k], ar_f[k], true, depth + 1)
+                show_into(b, ar_t(k), ar_i(k), ar_f(k), true, depth + 1)
                 b.write_word(": ")
-                show_into(b, ar_t[k + 1], ar_i[k + 1], ar_f[k + 1], true, depth + 1)
+                show_into(b, ar_t(k + 1), ar_i(k + 1), ar_f(k + 1), true, depth + 1)
             }
         }
         b.write_byte(125)
@@ -665,12 +766,12 @@ task show_into(b: ByteBuffer, t: int, i: int, f: num, quoted: bool, depth: int) 
         if t == T_SOME { b.write_word("some(") }
         if t == T_OK { b.write_word("ok(") }
         if t == T_ERR { b.write_word("err(") }
-        pilot s = ob_start[i]
-        show_into(b, ar_t[s], ar_i[s], ar_f[s], true, depth + 1)
+        pilot s = ob_start(i)
+        show_into(b, ar_t(s), ar_i(s), ar_f(s), true, depth + 1)
         b.write_byte(41)
     }
     else if t == T_INST or t == T_VAR {
-        pilot ty = ob_a[i]
+        pilot ty = ob_a(i)
         if t == T_VAR {
             b.write_word(nm_text[ty_name[ty_parent[ty]]])
             b.write_word("::")
@@ -679,19 +780,19 @@ task show_into(b: ByteBuffer, t: int, i: int, f: num, quoted: bool, depth: int) 
         pilot nf = ty_fcount[ty]
         if nf > 0 or t == T_INST {
             b.write_word(" \{ ")
-            pilot s = ob_start[i]
+            pilot s = ob_start(i)
             for each k in 0..nf {
                 if k > 0 { b.write_word(", ") }
                 b.write_word(nm_text[tf_name[ty_fstart[ty] + k]])
                 b.write_word(": ")
-                show_into(b, ar_t[s + k], ar_i[s + k], ar_f[s + k], true, depth + 1)
+                show_into(b, ar_t(s + k), ar_i(s + k), ar_f(s + k), true, depth + 1)
             }
             b.write_word(" \}")
         }
     }
     else if t == T_FUNC {
         b.write_word("<task ")
-        b.write_word(nm_text[pr_name[ob_a[i]]])
+        b.write_word(nm_text[pr_name[ob_a(i)]])
         b.write_byte(62)
     }
     else if t == T_NATIVE {
@@ -704,9 +805,9 @@ task show_into(b: ByteBuffer, t: int, i: int, f: num, quoted: bool, depth: int) 
     else if t == T_DOCTRINE { b.write_word(nm_text[dc_name[i]]) }
     else if t == T_NS { b.write_word(ns_name[i]) }
     else if t == T_RANGE {
-        b.write_word(ob_a[i].to_word())
-        if ob_c[i] == 1 { b.write_word("..=") } else { b.write_word("..") }
-        b.write_word(ob_b[i].to_word())
+        b.write_word(ob_a(i).to_word())
+        if ob_c(i) == 1 { b.write_word("..=") } else { b.write_word("..") }
+        b.write_word(ob_b(i).to_word())
     }
     else { b.write_word("<?>") }
 }
@@ -732,8 +833,8 @@ task type_name(t: int, i: int) -> word {
     if t == T_TUPLE { give back "tuple" }
     if t == T_SOME { give back "maybe" }
     if t == T_OK or t == T_ERR { give back "result" }
-    if t == T_INST { give back nm_text[ty_name[ob_a[i]]] }
-    if t == T_VAR { give back nm_text[ty_name[ty_parent[ob_a[i]]]] }
+    if t == T_INST { give back nm_text[ty_name[ob_a(i)]] }
+    if t == T_VAR { give back nm_text[ty_name[ty_parent[ob_a(i)]]] }
     if t == T_FUNC or t == T_NATIVE or t == T_BOUND { give back "task" }
     if t == T_TYPE { give back "type" }
     if t == T_NS { give back "namespace" }
@@ -760,37 +861,37 @@ task values_equal(t1: int, i1: int, f1: num, t2: int, i2: int, f2: num, depth: i
     if i1 == i2 { give back true }
     if depth > 48 { give back false }
     if t1 == T_FUNC or t1 == T_BOUND { give back false }
-    if t1 == T_RANGE { give back ob_a[i1] == ob_a[i2] and ob_b[i1] == ob_b[i2] and ob_c[i1] == ob_c[i2] }
+    if t1 == T_RANGE { give back ob_a(i1) == ob_a(i2) and ob_b(i1) == ob_b(i2) and ob_c(i1) == ob_c(i2) }
     if t1 == T_LIST or t1 == T_TUPLE or t1 == T_SOME or t1 == T_OK or t1 == T_ERR {
-        pilot n = ob_len[i1]
-        if n != ob_len[i2] { give back false }
-        pilot a = ob_start[i1]
-        pilot b = ob_start[i2]
+        pilot n = ob_len(i1)
+        if n != ob_len(i2) { give back false }
+        pilot a = ob_start(i1)
+        pilot b = ob_start(i2)
         for each k in 0..n {
-            if not values_equal(ar_t[a + k], ar_i[a + k], ar_f[a + k], ar_t[b + k], ar_i[b + k], ar_f[b + k], depth + 1) { give back false }
+            if not values_equal(ar_t(a + k), ar_i(a + k), ar_f(a + k), ar_t(b + k), ar_i(b + k), ar_f(b + k), depth + 1) { give back false }
         }
         give back true
     }
     if t1 == T_INST or t1 == T_VAR {
-        if ob_a[i1] != ob_a[i2] { give back false }
-        pilot n = ty_fcount[ob_a[i1]]
-        pilot a = ob_start[i1]
-        pilot b = ob_start[i2]
+        if ob_a(i1) != ob_a(i2) { give back false }
+        pilot n = ty_fcount[ob_a(i1)]
+        pilot a = ob_start(i1)
+        pilot b = ob_start(i2)
         for each k in 0..n {
-            if not values_equal(ar_t[a + k], ar_i[a + k], ar_f[a + k], ar_t[b + k], ar_i[b + k], ar_f[b + k], depth + 1) { give back false }
+            if not values_equal(ar_t(a + k), ar_i(a + k), ar_f(a + k), ar_t(b + k), ar_i(b + k), ar_f(b + k), depth + 1) { give back false }
         }
         give back true
     }
     if t1 == T_MAP {
-        if ob_c[i1] != ob_c[i2] { give back false }
-        pilot a = ob_start[i1]
-        for each e in 0..ob_len[i1] {
+        if ob_c(i1) != ob_c(i2) { give back false }
+        pilot a = ob_start(i1)
+        for each e in 0..ob_len(i1) {
             pilot k = a + e * 2
-            if ar_t[k] != T_TOMB {
-                pilot j = map_find(i2, ar_t[k], ar_i[k])
+            if ar_t(k) != T_TOMB {
+                pilot j = map_find(i2, ar_t(k), ar_i(k))
                 if j < 0 { give back false }
-                pilot v = ob_start[i2] + j * 2 + 1
-                if not values_equal(ar_t[k + 1], ar_i[k + 1], ar_f[k + 1], ar_t[v], ar_i[v], ar_f[v], depth + 1) { give back false }
+                pilot v = ob_start(i2) + j * 2 + 1
+                if not values_equal(ar_t(k + 1), ar_i(k + 1), ar_f(k + 1), ar_t(v), ar_i(v), ar_f(v), depth + 1) { give back false }
             }
         }
         give back true
@@ -834,7 +935,12 @@ task const_add(t: int, i: int, f: num) -> int {
     k_t.push(t)
     k_i.push(i)
     k_f.push(f)
-    give back k_t.length() - 1
+    pilot k = k_t.length() - 1
+    if CONST0 + k < STACK0 {
+        vs_t_set(CONST0 + k, t)
+        if t == T_NUM { vs_f_set(CONST0 + k, f) } else { vs_i_set(CONST0 + k, i) }
+    }
+    give back k
 }
 
 -- ── protos (compiled task bodies) ────────────────────────────────────────
@@ -862,7 +968,7 @@ task proto_new(name: int) -> int {
 -- A closure with no upvalues, made at load time (top-level tasks, methods).
 task func_plain(proto: int) -> int {
     pilot id = ob_new(T_FUNC, 0)
-    ob_a[id] = proto
+    ob_a_set(id, proto)
     give back id
 }
 
@@ -961,7 +1067,10 @@ task mt_find(owner: int, name: int) -> int {
     give back 0 - 1
 }
 
+-- goes up whenever a method table changes, so call sites drop what they cached
+pilot mut mt_version = 1
 task mt_set(owner: int, name: int, t: int, i: int) -> void {
+    mt_version += 1
     if mt_slots.length() == 0 { mt_rehash(1024) }
     pilot e = mt_find(owner, name)
     if e >= 0 {
@@ -1277,6 +1386,7 @@ task add_local(name: int) -> int {
     lc_slot.push(slot)
     lc_tsave.push(c_temp)
     c_temp = 0
+    fz_marks.push(cd.length())
     give back slot
 }
 
@@ -2092,7 +2202,7 @@ task name_ref(allow_assign: bool) -> void {
             }
         } else {
             is_fixed = gc_fixed_names.contains(name)
-            ann = gc_type_of[idx]
+            if idx < GLOBALS_MAX { ann = gc_type_of[idx] }
         }
         if is_fixed {
             c_fail("'{w}' is fixed. This binding was sworn to silence.")
@@ -2658,7 +2768,7 @@ task pilot_decl() -> void {
         pilot g = top_slot(name)
         emit1(OP_SET_GLOBAL, g)
         if fixed_ { gc_fixed_names.push(name) }
-        gc_type_of[g] = td
+        if g < GLOBALS_MAX { gc_type_of[g] = td }
         if fore { c_warnings.push("foreshadow at top level is never checked: {w}") }
     } else {
         add_local(name)
@@ -2681,7 +2791,7 @@ task task_decl() -> void {
         pilot g = top_slot(name)
         global_set(g, T_FUNC, f, 0.0)
         gc_fixed_names.push(name)
-        if name == N_MAIN { c_main_proto = ob_a[f] }
+        if name == N_MAIN { c_main_proto = ob_a(f) }
     } else {
         -- a local task: declare first so it can call itself
         add_local(name)
@@ -3891,12 +4001,12 @@ task warn(w: word) -> void {
 task capture_upvalue(at: int) -> int {
     for each k in 0..open_upv.length() {
         pilot u = open_upv[k]
-        if ob_b[u] == at { give back u }
+        if ob_b(u) == at { give back u }
     }
     pilot u = ob_new(T_UPV, 1)
-    ob_len[u] = 1
-    ob_b[u] = at
-    ob_c[u] = 1
+    ob_len_set(u, 1)
+    ob_b_set(u, at)
+    ob_c_set(u, 1)
     open_upv.push(u)
     give back u
 }
@@ -3905,10 +4015,10 @@ task close_upvalues(from: int) -> void {
     pilot mut k = 0
     repeat while k < open_upv.length() {
         pilot u = open_upv[k]
-        if ob_b[u] >= from {
-            pilot at = ob_b[u]
-            slot_set(ob_start[u], vs_t[at], vs_i[at], vs_f[at])
-            ob_c[u] = 0
+        if ob_b(u) >= from {
+            pilot at = ob_b(u)
+            slot_set(ob_start(u), vs_t(at), vs_i(at), vs_f(at))
+            ob_c_set(u, 0)
             pilot last = open_upv.pop()
             if k < open_upv.length() { open_upv[k] = last }
         } else {
@@ -3919,14 +4029,14 @@ task close_upvalues(from: int) -> void {
 
 task closed_upvalue(t: int, i: int, f: num) -> int {
     pilot u = ob_new(T_UPV, 1)
-    ob_len[u] = 1
-    ob_c[u] = 0
-    slot_set(ob_start[u], t, i, f)
+    ob_len_set(u, 1)
+    ob_c_set(u, 0)
+    slot_set(ob_start(u), t, i, f)
     give back u
 }
 
 -- ── call machinery ───────────────────────────────────────────────────────
-task cur_base() -> int { give back fr_base[fp] }
+task cur_base() -> int { give back fr_base(fp) }
 
 -- pushes a frame; args start at base, the result goes to ret
 task push_frame(clo: int, base: int, ret: int, kind: int, entry: int) -> bool {
@@ -3935,20 +4045,23 @@ task push_frame(clo: int, base: int, ret: int, kind: int, entry: int) -> bool {
         give back false
     }
     fp += 1
-    if fr_clo.length() <= fp {
-        fr_clo.push(0)
-        fr_base.push(0)
-        fr_ret.push(0)
-        fr_pc.push(0)
-        fr_host.push(0)
-    }
-    fr_clo[fp] = clo
-    fr_base[fp] = base
-    fr_ret[fp] = ret
-    fr_pc[fp] = pc
-    fr_host[fp] = kind
+    if fp >= fr_room { frame_room() }
+    fr_clo_set(fp, clo)
+    fr_base_set(fp, base)
+    fr_ret_set(fp, ret)
+    fr_pc_set(fp, pc)
+    fr_host_set(fp, kind)
+    fbase = base
     pc = entry
+    if sp > stack_safe { stack_room(stack_need + 1024) }
     give back true
+}
+
+task frame_room() -> void {
+    pilot mut room = fr_room * 2
+    if room < 64 { room = 64 }
+    fr_m = block_grow(fr_m, fr_room << 6, room << 6)
+    fr_room = room
 }
 
 task arity_curse(name: word, want: int, given: int) -> void {
@@ -3957,26 +4070,32 @@ task arity_curse(name: word, want: int, given: int) -> void {
 
 -- Calls the user task f with argc args at sp-argc. ret = result slot.
 task call_func(f: int, argc: int, ret: int, kind: int) -> bool {
-    pilot proto = ob_a[f]
-    if pr_arity[proto] != argc {
+    -- the task's entry and arity, kept in the object after its first call
+    pilot mut how = ob_b(f)
+    if how == 0 {
+        pilot proto = ob_a(f)
+        how = (pr_entry[proto] << 32) | pr_arity[proto]
+        ob_b_set(f, how)
+    }
+    if how & 4294967295 != argc {
+        pilot proto = ob_a(f)
         arity_curse(nm_text[pr_name[proto]], pr_arity[proto], argc)
         give back false
     }
-    give back push_frame(f, sp - argc, ret, kind, pr_entry[proto])
+    give back push_frame(f, sp - argc, ret, kind, how >> 32)
 }
 
 -- the result of a native call or host answer lands in slot ret
 task place_result(ret: int) -> void {
-    vs_t[ret] = rt
-    vs_i[ret] = ri
-    vs_f[ret] = rf
+    vs_t_set(ret, rt)
+    if rt == T_NUM { vs_f_set(ret, rf) } else { vs_i_set(ret, ri) }
     sp = ret + 1
 }
 
 -- Calls any callable value at slot `at` with argc args above it.
 task call_value(at: int, argc: int) -> void {
-    pilot t = vs_t[at]
-    pilot i = vs_i[at]
+    pilot t = vs_t(at)
+    pilot i = vs_i(at)
     if t == T_FUNC {
         call_func(i, argc, at, FR_NORMAL)
         give back
@@ -3987,12 +4106,11 @@ task call_value(at: int, argc: int) -> void {
     }
     if t == T_BOUND {
         -- [bound, args] -> [recv, args] and call the method with self
-        pilot s = ob_start[i]
-        vs_t[at] = ar_t[s]
-        vs_i[at] = ar_i[s]
-        vs_f[at] = ar_f[s]
-        pilot mt = ar_t[s + 1]
-        pilot mi = ar_i[s + 1]
+        pilot s = ob_start(i)
+        vs_t_set(at, ar_t(s))
+        vs_i_set(at, ar_i(s))
+        pilot mt = ar_t(s + 1)
+        pilot mi = ar_i(s + 1)
         if mt == T_FUNC {
             call_func(mi, argc + 1, at, FR_NORMAL)
         } else {
@@ -4038,7 +4156,7 @@ pilot mut mf_i = 0
 task find_method(t: int, i: int, name: int) -> bool {
     pilot mut e = 0 - 1
     if t == T_INST or t == T_VAR {
-        pilot ty = ob_a[i]
+        pilot ty = ob_a(i)
         e = mt_find(ty, name)
         if e < 0 and t == T_VAR { e = mt_find(ty_parent[ty], name) }
     } else if t == T_TYPE {
@@ -4055,13 +4173,12 @@ task find_method(t: int, i: int, name: int) -> bool {
 -- Invokes method `name` on the receiver at slot at with argc args above.
 -- kind: frame kind for user methods (operator dispatch uses others).
 task invoke_at(at: int, name: int, argc: int, kind: int) -> void {
-    pilot t = vs_t[at]
-    pilot i = vs_i[at]
+    pilot t = vs_t(at)
+    pilot i = vs_i(at)
     if t == T_NS {
         if not ns_member(i, name) { give back }
-        vs_t[at] = mf_t
-        vs_i[at] = mf_i
-        vs_f[at] = mf_f
+        vs_t_set(at, mf_t)
+        if mf_t == T_NUM { vs_f_set(at, mf_f) } else { vs_i_set(at, mf_i) }
         call_value(at, argc)
         give back
     }
@@ -4071,19 +4188,18 @@ task invoke_at(at: int, name: int, argc: int, kind: int) -> void {
             curse("{nm_text[ty_name[i]]} has no task named {nm_text[name]}")
             give back
         }
-        vs_t[at] = mt_t[e]
-        vs_i[at] = mt_i[e]
+        vs_t_set(at, mt_t[e])
+        vs_i_set(at, mt_i[e])
         call_value(at, argc)
         give back
     }
     if t == T_INST or t == T_VAR {
         -- a field holding a task is callable too
-        pilot fi = type_field_index(ob_a[i], name)
+        pilot fi = type_field_index(ob_a(i), name)
         if fi >= 0 {
-            pilot s = ob_start[i] + fi
-            vs_t[at] = ar_t[s]
-            vs_i[at] = ar_i[s]
-            vs_f[at] = ar_f[s]
+            pilot s = ob_start(i) + fi
+            vs_t_set(at, ar_t(s))
+            vs_i_set(at, ar_i(s))
             call_value(at, argc)
             give back
         }
@@ -4094,7 +4210,7 @@ task invoke_at(at: int, name: int, argc: int, kind: int) -> void {
         give back
     }
     if mf_t == T_FUNC {
-        pilot proto = ob_a[mf_i]
+        pilot proto = ob_a(mf_i)
         if pr_self[proto] != 1 {
             curse("{nm_text[name]} has no self: call it as Type::{nm_text[name]}(...)")
             give back
@@ -4125,13 +4241,13 @@ task ns_member(ns: int, name: int) -> bool {
     mf_f = 0.0
     if mt_t[e] == 0 - 1 {
         pilot g = mt_i[e]
-        if gl_def[g] == 0 {
+        if vs_t(g + 1) == T_UNDEF {
             curse("{ns_name[ns]}::{nm_text[name]} is not set yet")
             give back false
         }
-        mf_t = gl_t[g]
-        mf_i = gl_i[g]
-        mf_f = gl_f[g]
+        mf_t = vs_t(g + 1)
+        mf_i = vs_i(g + 1)
+        mf_f = vs_f(g + 1)
         give back true
     }
     if mt_t[e] == 0 - 2 {
@@ -4150,9 +4266,9 @@ task ns_member(ns: int, name: int) -> bool {
 -- a bound method object: [receiver, method]
 task bound_new(t: int, i: int, f: num, mt: int, mi: int) -> int {
     pilot b = ob_new(T_BOUND, 2)
-    ob_len[b] = 2
-    slot_set(ob_start[b], t, i, f)
-    slot_set(ob_start[b] + 1, mt, mi, 0.0)
+    ob_len_set(b, 2)
+    slot_set(ob_start(b), t, i, f)
+    slot_set(ob_start(b) + 1, mt, mi, 0.0)
     give back b
 }
 
@@ -4218,11 +4334,11 @@ task op_method(op: int) -> word {
 task binary(op: int) -> void {
     pilot a = sp - 2
     pilot b = sp - 1
-    pilot ta = vs_t[a]
-    pilot tb = vs_t[b]
+    pilot ta = vs_t(a)
+    pilot tb = vs_t(b)
     if ta == T_INT and tb == T_INT {
-        pilot x = vs_i[a]
-        pilot y = vs_i[b]
+        pilot x = vs_i(a)
+        pilot y = vs_i(b)
         pilot mut r = 0
         if op == OP_ADD {
             if not add_ok(x, y) {
@@ -4296,7 +4412,7 @@ task binary(op: int) -> void {
             }
             if op == OP_SHL { r = x << y } else { r = x >> y }
         }
-        vs_i[a] = r
+        vs_i_set(a, r)
         sp -= 1
         give back
     }
@@ -4305,8 +4421,8 @@ task binary(op: int) -> void {
             curse("bitwise {op_word(op)} works on ints only")
             give back
         }
-        pilot x = as_num(ta, vs_i[a], vs_f[a])
-        pilot y = as_num(tb, vs_i[b], vs_f[b])
+        pilot x = as_num(ta, vs_i(a), vs_f(a))
+        pilot y = as_num(tb, vs_i(b), vs_f(b))
         pilot mut r = 0.0
         if op == OP_ADD { r = x + y }
         if op == OP_SUB { r = x - y }
@@ -4314,46 +4430,45 @@ task binary(op: int) -> void {
         if op == OP_DIV { r = x / y }
         if op == OP_MOD { r = num_mod(x, y) }
         if op == OP_POW { r = num_pow(x, y) }
-        vs_t[a] = T_NUM
-        vs_i[a] = 0
-        vs_f[a] = r
+        vs_t_set(a, T_NUM)
+        vs_f_set(a, r)
         sp -= 1
         give back
     }
     if op == OP_ADD and ta == T_WORD and tb == T_WORD {
-        vs_i[a] = str_new(st_text[vs_i[a]] + st_text[vs_i[b]])
+        vs_i_set(a, str_new(st_text[vs_i(a)] + st_text[vs_i(b)]))
         sp -= 1
         give back
     }
     if op == OP_ADD and ta == T_LIST and tb == T_LIST {
-        pilot l1 = vs_i[a]
-        pilot l2 = vs_i[b]
-        pilot n1 = ob_len[l1]
-        pilot n2 = ob_len[l2]
+        pilot l1 = vs_i(a)
+        pilot l2 = vs_i(b)
+        pilot n1 = ob_len(l1)
+        pilot n2 = ob_len(l2)
         pilot id = ob_new(T_LIST, n1 + n2)
-        pilot s = ob_start[id]
+        pilot s = ob_start(id)
         for each k in 0..n1 {
-            pilot q = ob_start[l1] + k
-            slot_set(s + k, ar_t[q], ar_i[q], ar_f[q])
+            pilot q = ob_start(l1) + k
+            slot_set(s + k, ar_t(q), ar_i(q), ar_f(q))
         }
         for each k in 0..n2 {
-            pilot q = ob_start[l2] + k
-            slot_set(s + n1 + k, ar_t[q], ar_i[q], ar_f[q])
+            pilot q = ob_start(l2) + k
+            slot_set(s + n1 + k, ar_t(q), ar_i(q), ar_f(q))
         }
-        ob_len[id] = n1 + n2
-        vs_i[a] = id
+        ob_len_set(id, n1 + n2)
+        vs_i_set(a, id)
         sp -= 1
         give back
     }
     if ta == T_INST or ta == T_VAR {
         pilot m = op_method(op)
-        if m != "" and find_method(ta, vs_i[a], name_id(m)) and mf_t == T_FUNC {
+        if m != "" and find_method(ta, vs_i(a), name_id(m)) and mf_t == T_FUNC {
             call_func(mf_i, 2, a, FR_NORMAL)
             give back
         }
     }
-    pilot an = type_name(ta, vs_i[a])
-    pilot bn = type_name(tb, vs_i[b])
+    pilot an = type_name(ta, vs_i(a))
+    pilot bn = type_name(tb, vs_i(b))
     if op == OP_ADD and (ta == T_WORD or tb == T_WORD) {
         curse("can't add {an} and {bn}: use interpolation, \"\{x\}\"")
         give back
@@ -4365,9 +4480,9 @@ task binary(op: int) -> void {
 task compare_op(op: int) -> void {
     pilot a = sp - 2
     pilot b = sp - 1
-    pilot ta = vs_t[a]
+    pilot ta = vs_t(a)
     if ta == T_INST or ta == T_VAR {
-        if find_method(ta, vs_i[a], name_id("compare")) and mf_t == T_FUNC {
+        if find_method(ta, vs_i(a), name_id("compare")) and mf_t == T_FUNC {
             pilot mut kind = FR_LT
             if op == OP_LE { kind = FR_LE }
             if op == OP_GT { kind = FR_GT }
@@ -4376,10 +4491,10 @@ task compare_op(op: int) -> void {
             give back
         }
     }
-    pilot c = values_compare(ta, vs_i[a], vs_f[a], vs_t[b], vs_i[b], vs_f[b])
+    pilot c = values_compare(ta, vs_i(a), vs_f(a), vs_t(b), vs_i(b), vs_f(b))
     if cmp_bad {
-        pilot an = type_name(ta, vs_i[a])
-        pilot bn = type_name(vs_t[b], vs_i[b])
+        pilot an = type_name(ta, vs_i(a))
+        pilot bn = type_name(vs_t(b), vs_i(b))
         curse("can't compare {an} and {bn} with {op_word(op)}")
         give back
     }
@@ -4389,31 +4504,31 @@ task compare_op(op: int) -> void {
     if op == OP_GT { r = c > 0 }
     if op == OP_GE { r = c >= 0 }
     sp -= 1
-    vs_t[a] = T_BOOL
-    if r { vs_i[a] = 1 } else { vs_i[a] = 0 }
+    vs_t_set(a, T_BOOL)
+    if r { vs_i_set(a, 1) } else { vs_i_set(a, 0) }
 }
 
 -- == / != on the two values on top
 task equal_op(negate: bool) -> void {
     pilot a = sp - 2
     pilot b = sp - 1
-    pilot ta = vs_t[a]
-    if (ta == T_INST or ta == T_VAR) and vs_t[b] == ta {
-        if find_method(ta, vs_i[a], name_id("equals")) and mf_t == T_FUNC {
+    pilot ta = vs_t(a)
+    if (ta == T_INST or ta == T_VAR) and vs_t(b) == ta {
+        if find_method(ta, vs_i(a), name_id("equals")) and mf_t == T_FUNC {
             if negate { call_func(mf_i, 2, a, FR_NEGATE) } else { call_func(mf_i, 2, a, FR_NORMAL) }
             give back
         }
     }
-    pilot mut r = values_equal(ta, vs_i[a], vs_f[a], vs_t[b], vs_i[b], vs_f[b], 0)
+    pilot mut r = values_equal(ta, vs_i(a), vs_f(a), vs_t(b), vs_i(b), vs_f(b), 0)
     if negate { r = not r }
     sp -= 1
-    vs_t[a] = T_BOOL
-    if r { vs_i[a] = 1 } else { vs_i[a] = 0 }
+    vs_t_set(a, T_BOOL)
+    if r { vs_i_set(a, 1) } else { vs_i_set(a, 0) }
 }
 
 task need_bool(at: int, what: word) -> bool {
-    if vs_t[at] == T_BOOL { give back true }
-    pilot tn = type_name(vs_t[at], vs_i[at])
+    if vs_t(at) == T_BOOL { give back true }
+    pilot tn = type_name(vs_t(at), vs_i(at))
     curse("{what} needs a bool, got {tn}. There is no truthiness here.")
     give back false
 }
@@ -4427,52 +4542,50 @@ task index_curse(i: int, n: int, what: word) -> void {
 task index_op() -> void {
     pilot a = sp - 2
     pilot b = sp - 1
-    pilot t = vs_t[a]
-    pilot o = vs_i[a]
+    pilot t = vs_t(a)
+    pilot o = vs_i(a)
     if t == T_LIST or t == T_TUPLE {
-        if vs_t[b] != T_INT {
-            pilot tn = type_name(vs_t[b], vs_i[b])
+        if vs_t(b) != T_INT {
+            pilot tn = type_name(vs_t(b), vs_i(b))
             curse("a list index must be an int, got {tn}")
             give back
         }
-        pilot k = vs_i[b]
-        pilot n = ob_len[o]
+        pilot k = vs_i(b)
+        pilot n = ob_len(o)
         if k < 0 or k >= n {
             if t == T_LIST { index_curse(k, n, "list") } else { index_curse(k, n, "tuple") }
             give back
         }
-        pilot q = ob_start[o] + k
+        pilot q = ob_start(o) + k
         sp -= 1
-        vs_t[a] = ar_t[q]
-        vs_i[a] = ar_i[q]
-        vs_f[a] = ar_f[q]
+        vs_t_set(a, ar_t(q))
+        vs_i_set(a, ar_i(q))
         give back
     }
     if t == T_MAP {
-        if not key_ok(vs_t[b]) {
+        if not key_ok(vs_t(b)) {
             curse("map keys are words, ints or bools")
             give back
         }
-        pilot e = map_find(o, vs_t[b], vs_i[b])
+        pilot e = map_find(o, vs_t(b), vs_i(b))
         if e < 0 {
-            pilot ks = show(vs_t[b], vs_i[b], vs_f[b], true)
+            pilot ks = show(vs_t(b), vs_i(b), vs_f(b), true)
             curse("key {ks} is not in the map")
             give back
         }
-        pilot q = ob_start[o] + e * 2 + 1
+        pilot q = ob_start(o) + e * 2 + 1
         sp -= 1
-        vs_t[a] = ar_t[q]
-        vs_i[a] = ar_i[q]
-        vs_f[a] = ar_f[q]
+        vs_t_set(a, ar_t(q))
+        vs_i_set(a, ar_i(q))
         give back
     }
     if t == T_WORD {
-        if vs_t[b] != T_INT {
+        if vs_t(b) != T_INT {
             curse("a word index must be an int")
             give back
         }
         pilot w = st_text[o]
-        pilot k = vs_i[b]
+        pilot k = vs_i(b)
         pilot n = utf8_len(w)
         if k < 0 or k >= n {
             index_curse(k, n, "word")
@@ -4480,7 +4593,7 @@ task index_op() -> void {
         }
         pilot off = utf8_offset(w, k)
         sp -= 1
-        vs_i[a] = str_new(word_bytes(w, off, utf8_width(w, off)))
+        vs_i_set(a, str_new(word_bytes(w, off, utf8_width(w, off))))
         give back
     }
     if t == T_INST or t == T_VAR {
@@ -4498,29 +4611,29 @@ task set_index_op() -> void {
     pilot a = sp - 3
     pilot b = sp - 2
     pilot v = sp - 1
-    pilot t = vs_t[a]
-    pilot o = vs_i[a]
+    pilot t = vs_t(a)
+    pilot o = vs_i(a)
     if t == T_LIST {
-        if vs_t[b] != T_INT {
+        if vs_t(b) != T_INT {
             curse("a list index must be an int")
             give back
         }
-        pilot k = vs_i[b]
-        pilot n = ob_len[o]
+        pilot k = vs_i(b)
+        pilot n = ob_len(o)
         if k < 0 or k >= n {
             index_curse(k, n, "list")
             give back
         }
-        slot_set(ob_start[o] + k, vs_t[v], vs_i[v], vs_f[v])
+        slot_set(ob_start(o) + k, vs_t(v), vs_i(v), vs_f(v))
         sp -= 3
         give back
     }
     if t == T_MAP {
-        if not key_ok(vs_t[b]) {
+        if not key_ok(vs_t(b)) {
             curse("map keys are words, ints or bools")
             give back
         }
-        map_set(o, vs_t[b], vs_i[b], vs_f[b], vs_t[v], vs_i[v], vs_f[v])
+        map_set(o, vs_t(b), vs_i(b), vs_f(b), vs_t(v), vs_i(v), vs_f(v))
         sp -= 3
         give back
     }
@@ -4541,44 +4654,40 @@ task set_index_op() -> void {
 
 task get_field_op(name: int) -> void {
     pilot a = sp - 1
-    pilot t = vs_t[a]
-    pilot o = vs_i[a]
+    pilot t = vs_t(a)
+    pilot o = vs_i(a)
     if t == T_INST or t == T_VAR {
-        pilot fi = type_field_index(ob_a[o], name)
+        pilot fi = type_field_index(ob_a(o), name)
         if fi >= 0 {
-            pilot q = ob_start[o] + fi
-            vs_t[a] = ar_t[q]
-            vs_i[a] = ar_i[q]
-            vs_f[a] = ar_f[q]
+            pilot q = ob_start(o) + fi
+            vs_t_set(a, ar_t(q))
+            vs_i_set(a, ar_i(q))
             give back
         }
     }
     if t == T_NS {
         if not ns_member(o, name) { give back }
-        vs_t[a] = mf_t
-        vs_i[a] = mf_i
-        vs_f[a] = mf_f
+        vs_t_set(a, mf_t)
+        if mf_t == T_NUM { vs_f_set(a, mf_f) } else { vs_i_set(a, mf_i) }
         give back
     }
     if t == T_TYPE {
         pilot e = mt_find(o, name)
         if e >= 0 {
-            vs_t[a] = mt_t[e]
-            vs_i[a] = mt_i[e]
-            vs_f[a] = 0.0
+            vs_t_set(a, mt_t[e])
+            vs_i_set(a, mt_i[e])
             give back
         }
     }
     if find_method(t, o, name) {
-        if mf_t == T_FUNC and pr_self[ob_a[mf_i]] != 1 {
-            vs_t[a] = mf_t
-            vs_i[a] = mf_i
+        if mf_t == T_FUNC and pr_self[ob_a(mf_i)] != 1 {
+            vs_t_set(a, mf_t)
+            vs_i_set(a, mf_i)
             give back
         }
-        pilot b = bound_new(t, o, vs_f[a], mf_t, mf_i)
-        vs_t[a] = T_BOUND
-        vs_i[a] = b
-        vs_f[a] = 0.0
+        pilot b = bound_new(t, o, vs_f(a), mf_t, mf_i)
+        vs_t_set(a, T_BOUND)
+        vs_i_set(a, b)
         give back
     }
     pilot tn = type_name(t, o)
@@ -4588,12 +4697,12 @@ task get_field_op(name: int) -> void {
 task set_field_op(name: int) -> void {
     pilot a = sp - 2
     pilot v = sp - 1
-    pilot t = vs_t[a]
-    pilot o = vs_i[a]
+    pilot t = vs_t(a)
+    pilot o = vs_i(a)
     if t == T_INST or t == T_VAR {
-        pilot fi = type_field_index(ob_a[o], name)
+        pilot fi = type_field_index(ob_a(o), name)
         if fi >= 0 {
-            slot_set(ob_start[o] + fi, vs_t[v], vs_i[v], vs_f[v])
+            slot_set(ob_start(o) + fi, vs_t(v), vs_i(v), vs_f(v))
             sp -= 2
             give back
         }
@@ -4604,18 +4713,17 @@ task set_field_op(name: int) -> void {
 
 task get_elem_op(k: int) -> void {
     pilot a = sp - 1
-    pilot t = vs_t[a]
-    pilot o = vs_i[a]
+    pilot t = vs_t(a)
+    pilot o = vs_i(a)
     if t == T_TUPLE or t == T_LIST {
-        pilot n = ob_len[o]
+        pilot n = ob_len(o)
         if k < 0 or k >= n {
             if t == T_LIST { index_curse(k, n, "list") } else { index_curse(k, n, "tuple") }
             give back
         }
-        pilot q = ob_start[o] + k
-        vs_t[a] = ar_t[q]
-        vs_i[a] = ar_i[q]
-        vs_f[a] = ar_f[q]
+        pilot q = ob_start(o) + k
+        vs_t_set(a, ar_t(q))
+        vs_i_set(a, ar_i(q))
         give back
     }
     pilot tn = type_name(t, o)
@@ -4630,12 +4738,12 @@ task new_inst_op(ty: int, n: int, names_at: int) -> void {
     pilot mut tname = nm_text[ty_name[ty]]
     if kind == T_VAR { tname = nm_text[ty_name[ty_parent[ty]]] + "::" + tname }
     pilot id = ob_new(kind, nf)
-    ob_a[id] = ty
-    ob_len[id] = nf
-    pilot s = ob_start[id]
+    ob_a_set(id, ty)
+    ob_len_set(id, nf)
+    pilot s = ob_start(id)
     pilot mut seen = List::filled(0, nf)
     for each k in 0..n {
-        pilot fname = cd[names_at + k]
+        pilot fname = code(names_at + k)
         pilot fi = type_field_index(ty, fname)
         if fi < 0 {
             curse("{tname} has no field named {nm_text[fname]}")
@@ -4647,7 +4755,7 @@ task new_inst_op(ty: int, n: int, names_at: int) -> void {
         }
         seen[fi] = 1
         pilot from = sp - n + k
-        slot_set(s + fi, vs_t[from], vs_i[from], vs_f[from])
+        slot_set(s + fi, vs_t(from), vs_i(from), vs_f(from))
     }
     for each k in 0..nf {
         if seen[k] == 0 {
@@ -4661,7 +4769,7 @@ task new_inst_op(ty: int, n: int, names_at: int) -> void {
 
 task is_type(t: int, i: int, target: int) -> bool {
     if t != T_INST and t != T_VAR { give back false }
-    pilot ty = ob_a[i]
+    pilot ty = ob_a(i)
     if ty == target { give back true }
     give back ty_kind[ty] == TY_CASE and ty_parent[ty] == target
 }
@@ -4669,16 +4777,15 @@ task is_type(t: int, i: int, target: int) -> bool {
 -- annotation check on the top value (num accepts an int and converts it)
 task check_type_op(td: int) -> void {
     pilot a = sp - 1
-    pilot t = vs_t[a]
-    pilot i = vs_i[a]
+    pilot t = vs_t(a)
+    pilot i = vs_i(a)
     pilot k = td_kind[td]
     pilot mut good = true
     if k == TD_INT { good = t == T_INT }
     else if k == TD_NUM {
         if t == T_INT {
-            vs_t[a] = T_NUM
-            vs_f[a] = i.to_num()
-            vs_i[a] = 0
+            vs_t_set(a, T_NUM)
+            vs_f_set(a, i.to_num())
             give back
         }
         good = t == T_NUM
@@ -4699,7 +4806,7 @@ task check_type_op(td: int) -> void {
         if ty >= 0 {
             good = is_type(t, i, ty)
         } else if dc >= 0 {
-            good = (t == T_INST or t == T_VAR) and (implements(ob_a[i], dc) or (t == T_VAR and implements(ty_parent[ob_a[i]], dc)))
+            good = (t == T_INST or t == T_VAR) and (implements(ob_a(i), dc) or (t == T_VAR and implements(ty_parent[ob_a(i)], dc)))
         }
     }
     if not good {
@@ -4711,47 +4818,47 @@ task check_type_op(td: int) -> void {
 -- unpacks the tuple or list on top into n values
 task unpack_op(n: int) -> void {
     pilot a = sp - 1
-    pilot t = vs_t[a]
-    pilot o = vs_i[a]
+    pilot t = vs_t(a)
+    pilot o = vs_i(a)
     if t != T_TUPLE and t != T_LIST {
         pilot tn = type_name(t, o)
         curse("can't unpack a {tn} into {n} names")
         give back
     }
-    if ob_len[o] != n {
-        curse("can't unpack {ob_len[o]} values into {n} names")
+    if ob_len(o) != n {
+        curse("can't unpack {ob_len(o)} values into {n} names")
         give back
     }
     sp -= 1
     stack_room(n)
-    pilot s = ob_start[o]
-    for each k in 0..n { push_v(ar_t[s + k], ar_i[s + k], ar_f[s + k]) }
+    pilot s = ob_start(o)
+    for each k in 0..n { push_v(ar_t(s + k), ar_i(s + k), ar_f(s + k)) }
 }
 
 -- iteration: the iterable is in local it, the cursor in local idx
 -- pushes the next value and returns true, or returns false when done
 task iter_next(it: int, idx: int) -> bool {
-    pilot t = vs_t[it]
-    pilot o = vs_i[it]
-    pilot k = vs_i[idx]
+    pilot t = vs_t(it)
+    pilot o = vs_i(it)
+    pilot k = vs_i(idx)
     if t == T_LIST or t == T_TUPLE {
-        if k >= ob_len[o] { give back false }
-        pilot q = ob_start[o] + k
-        vs_i[idx] = k + 1
-        push_v(ar_t[q], ar_i[q], ar_f[q])
+        if k >= ob_len(o) { give back false }
+        pilot q = ob_start(o) + k
+        vs_i_set(idx, k + 1)
+        push_v(ar_t(q), ar_i(q), ar_f(q))
         give back true
     }
     if t == T_MAP {
         pilot mut e = k
-        pilot s = ob_start[o]
-        repeat while e < ob_len[o] and ar_t[s + e * 2] == T_TOMB { e += 1 }
-        if e >= ob_len[o] { give back false }
+        pilot s = ob_start(o)
+        repeat while e < ob_len(o) and ar_t(s + e * 2) == T_TOMB { e += 1 }
+        if e >= ob_len(o) { give back false }
         pilot tu = tuple_new(2)
-        pilot ts = ob_start[tu]
-        pilot q = ob_start[o] + e * 2
-        slot_set(ts, ar_t[q], ar_i[q], ar_f[q])
-        slot_set(ts + 1, ar_t[q + 1], ar_i[q + 1], ar_f[q + 1])
-        vs_i[idx] = e + 1
+        pilot ts = ob_start(tu)
+        pilot q = ob_start(o) + e * 2
+        slot_set(ts, ar_t(q), ar_i(q), ar_f(q))
+        slot_set(ts + 1, ar_t(q + 1), ar_i(q + 1), ar_f(q + 1))
+        vs_i_set(idx, e + 1)
         push_v(T_TUPLE, tu, 0.0)
         give back true
     }
@@ -4759,17 +4866,17 @@ task iter_next(it: int, idx: int) -> bool {
         pilot w = st_text[o]
         if k >= w.byte_length() { give back false }
         pilot wd = utf8_width(w, k)
-        vs_i[idx] = k + wd
+        vs_i_set(idx, k + wd)
         push_v(T_WORD, str_new(word_bytes(w, k, wd)), 0.0)
         give back true
     }
     if t == T_RANGE {
-        pilot v = ob_a[o] + k
-        pilot hi = ob_b[o]
-        if ob_c[o] == 1 {
+        pilot v = ob_a(o) + k
+        pilot hi = ob_b(o)
+        if ob_c(o) == 1 {
             if v > hi { give back false }
         } else if v >= hi { give back false }
-        vs_i[idx] = k + 1
+        vs_i_set(idx, k + 1)
         push_v(T_INT, v, 0.0)
         give back true
     }
@@ -4782,9 +4889,8 @@ task iterable(t: int) -> bool {
 
 -- ── the loop ─────────────────────────────────────────────────────────────
 task set_top_bool(b: bool) -> void {
-    vs_t[sp - 1] = T_BOOL
-    if b { vs_i[sp - 1] = 1 } else { vs_i[sp - 1] = 0 }
-    vs_f[sp - 1] = 0.0
+    vs_t_set(sp - 1, T_BOOL)
+    if b { vs_i_set(sp - 1, 1) } else { vs_i_set(sp - 1, 0) }
 }
 
 -- the result of the frame that just returned, adjusted for its kind.
@@ -4798,15 +4904,15 @@ task after_return(kind: int) -> bool {
     }
     if kind == FR_NEGATE {
         if not need_bool(a, "equals") { give back false }
-        set_top_bool(vs_i[a] == 0)
+        set_top_bool(vs_i(a) == 0)
         give back true
     }
     if kind >= FR_LT and kind <= FR_GE {
-        if vs_t[a] != T_INT {
+        if vs_t(a) != T_INT {
             curse("compare must give back an int")
             give back false
         }
-        pilot c = vs_i[a]
+        pilot c = vs_i(a)
         if kind == FR_LT { set_top_bool(c < 0) }
         if kind == FR_LE { set_top_bool(c <= 0) }
         if kind == FR_GT { set_top_bool(c > 0) }
@@ -4815,9 +4921,9 @@ task after_return(kind: int) -> bool {
     }
     if kind == FR_HOST {
         sp -= 1
-        rt = vs_t[sp]
-        ri = vs_i[sp]
-        rf = vs_f[sp]
+        rt = vs_t(sp)
+        ri = vs_i(sp)
+        rf = vs_f(sp)
         vm_status = FKS_DONE
         give back false
     }
@@ -4825,24 +4931,678 @@ task after_return(kind: int) -> bool {
 }
 
 task do_return() -> void {
-    pilot rtag = vs_t[sp - 1]
-    pilot rint = vs_i[sp - 1]
-    pilot rnum = vs_f[sp - 1]
-    pilot base = fr_base[fp]
+    pilot rtag = vs_t(sp - 1)
+    pilot rint = vs_i(sp - 1)
+    pilot rnum = vs_f(sp - 1)
+    pilot base = fr_base(fp)
     close_upvalues(base)
-    pilot ret = fr_ret[fp]
-    pilot kind = fr_host[fp]
-    pc = fr_pc[fp]
+    pilot ret = fr_ret(fp)
+    pilot kind = fr_host(fp)
+    pc = fr_pc(fp)
     if kind == FR_MODULE {
-        pilot clo = fr_clo[fp]
+        pilot clo = fr_clo(fp)
         mod_state[0 - clo - 2] = 2
     }
     fp -= 1
+    if fp >= 0 { fbase = fr_base(fp) }
     sp = ret
     push_v(rtag, rint, rnum)
     after_return(kind)
 }
 
+-- where "..." with interpolations is put together
+pilot mut text_buf = ByteBuffer::with_capacity(256)
+
+-- one plain instruction; pc is already past its opcode
+task run_plain(op: int) -> void {
+    when op {
+        1 -> {
+            pilot k = code(pc)
+            pc += 1
+            push_v(k_t[k], k_i[k], k_f[k])
+        }
+        2 -> { push_v(T_NOBODY, 0, 0.0) }
+        3 -> { push_v(T_BOOL, 1, 0.0) }
+        4 -> { push_v(T_BOOL, 0, 0.0) }
+        5 -> { sp -= 1 }
+        6 -> { push_v(vs_t(sp - 1), vs_i(sp - 1), vs_f(sp - 1)) }
+        7 -> {
+            pilot a = sp - 1
+            pilot b = sp - 2
+            pilot t = vs_t(a)
+            pilot i = vs_i(a)
+            pilot f = vs_f(a)
+            vs_t_set(a, vs_t(b))
+            vs_i_set(a, vs_i(b))
+            vs_t_set(b, t)
+            vs_i_set(b, i)
+        }
+        8 -> {
+            pilot q = fbase + code(pc)
+            pc += 1
+            push_v(vs_t(q), vs_i(q), vs_f(q))
+        }
+        9 -> {
+            pilot q = fbase + code(pc)
+            pc += 1
+            sp -= 1
+            vs_t_set(q, vs_t(sp))
+            vs_i_set(q, vs_i(sp))
+        }
+        10 -> {
+            pilot g = code(pc)
+            pc += 1
+            if vs_t(g + 1) == T_UNDEF {
+                curse("Nobody named {nm_text[gl_name[g]]} exists. Not in this world line.")
+            } else {
+                push_v(vs_t(g + 1), vs_i(g + 1), vs_f(g + 1))
+            }
+        }
+        11 -> {
+            pilot g = code(pc)
+            pc += 1
+            sp -= 1
+            global_set(g, vs_t(sp), vs_i(sp), vs_f(sp))
+        }
+        12 -> {
+            pilot u = ar_i(ob_start(fr_clo(fp)) + code(pc))
+            pc += 1
+            if ob_c(u) == 1 {
+                pilot q = ob_b(u)
+                push_v(vs_t(q), vs_i(q), vs_f(q))
+            } else {
+                pilot q = ob_start(u)
+                push_v(ar_t(q), ar_i(q), ar_f(q))
+            }
+        }
+        13 -> {
+            pilot u = ar_i(ob_start(fr_clo(fp)) + code(pc))
+            pc += 1
+            sp -= 1
+            if ob_c(u) == 1 {
+                pilot q = ob_b(u)
+                vs_t_set(q, vs_t(sp))
+                vs_i_set(q, vs_i(sp))
+            } else {
+                slot_set(ob_start(u), vs_t(sp), vs_i(sp), vs_f(sp))
+            }
+        }
+        14 -> {
+            close_upvalues(fbase + code(pc))
+            pc += 1
+        }
+        15 -> {
+            sp -= code(pc)
+            pc += 1
+        }
+        16 -> {
+            pilot n = code(pc)
+            pc += 1
+            pilot top = sp - 1
+            pilot to = sp - 1 - n
+            vs_t_set(to, vs_t(top))
+            vs_i_set(to, vs_i(top))
+            sp -= n
+        }
+        17 -> { pc = code(pc) }
+        18 -> {
+            pilot a = sp - 1
+            if need_bool(a, "a condition") {
+                sp -= 1
+                if vs_i(a) == 0 { pc = code(pc) } else { pc += 1 }
+            }
+        }
+        19 -> {
+            -- and
+            pilot a = sp - 1
+            if need_bool(a, "and") {
+                if vs_i(a) == 0 {
+                    pc = code(pc)
+                } else {
+                    sp -= 1
+                    pc += 1
+                }
+            }
+        }
+        20 -> {
+            -- or
+            pilot a = sp - 1
+            if need_bool(a, "or") {
+                if vs_i(a) == 1 {
+                    pc = code(pc)
+                } else {
+                    sp -= 1
+                    pc += 1
+                }
+            }
+        }
+        21 -> {
+            pilot n = code(pc)
+            pc += 1
+            call_value(sp - n - 1, n)
+        }
+        22 -> {
+            pilot name = code(pc)
+            pilot n = code(pc + 1)
+            pc += 2
+            invoke_at(sp - n - 1, name, n, FR_NORMAL)
+        }
+        23 -> { do_return() }
+        24 -> { make_closure() }
+        25 -> { binary(op) }
+        26 -> { binary(op) }
+        27 -> { binary(op) }
+        28 -> { binary(op) }
+        29 -> { binary(op) }
+        30 -> { binary(op) }
+        39 -> { binary(op) }
+        40 -> { binary(op) }
+        41 -> { binary(op) }
+        42 -> { binary(op) }
+        43 -> { binary(op) }
+        31 -> {
+            pilot a = sp - 1
+            pilot t = vs_t(a)
+            if t == T_INT {
+                if vs_i(a) == INT_MIN {
+                    curse("integer overflow in -({vs_i(a)})")
+                } else {
+                    vs_i_set(a, 0 - vs_i(a))
+                }
+            } else if t == T_NUM {
+                vs_f_set(a, 0.0 - vs_f(a))
+            } else if (t == T_INST or t == T_VAR) and find_method(t, vs_i(a), name_id("neg")) and mf_t == T_FUNC {
+                call_func(mf_i, 1, a, FR_NORMAL)
+            } else {
+                pilot tn = type_name(t, vs_i(a))
+                curse("can't negate a {tn}")
+            }
+        }
+        32 -> {
+            pilot a = sp - 1
+            if need_bool(a, "not") { set_top_bool(vs_i(a) == 0) }
+        }
+        33 -> { equal_op(false) }
+        34 -> { equal_op(true) }
+        35 -> { compare_op(op) }
+        36 -> { compare_op(op) }
+        37 -> { compare_op(op) }
+        38 -> { compare_op(op) }
+        44 -> {
+            pilot a = sp - 1
+            if vs_t(a) != T_INT {
+                curse("~ works on ints only")
+            } else {
+                vs_i_set(a, 0 - vs_i(a) - 1)
+            }
+        }
+        45 -> {
+            pilot n = code(pc)
+            pc += 1
+            pilot id = list_from_stack(n)
+            sp -= n
+            push_v(T_LIST, id, 0.0)
+        }
+        46 -> {
+            pilot n = code(pc)
+            pc += 1
+            pilot id = map_new(n)
+            pilot s0 = sp - n * 2
+            pilot mut good = true
+            for each k in 0..n {
+                pilot kq = s0 + k * 2
+                if not key_ok(vs_t(kq)) {
+                    curse("map keys are words, ints or bools")
+                    good = false
+                    break
+                }
+                map_set(id, vs_t(kq), vs_i(kq), vs_f(kq), vs_t(kq + 1), vs_i(kq + 1), vs_f(kq + 1))
+            }
+            if good {
+                sp = s0
+                push_v(T_MAP, id, 0.0)
+            }
+        }
+        47 -> {
+            pilot n = code(pc)
+            pc += 1
+            pilot id = tuple_new(n)
+            pilot s = ob_start(id)
+            for each k in 0..n {
+                pilot q = sp - n + k
+                slot_set(s + k, vs_t(q), vs_i(q), vs_f(q))
+            }
+            sp -= n
+            push_v(T_TUPLE, id, 0.0)
+        }
+        48 -> { index_op() }
+        49 -> { set_index_op() }
+        50 -> {
+            pilot name = code(pc)
+            pc += 1
+            get_field_op(name)
+        }
+        51 -> {
+            pilot name = code(pc)
+            pc += 1
+            set_field_op(name)
+        }
+        52 -> {
+            sp -= 1
+            emit_line(show(vs_t(sp), vs_i(sp), vs_f(sp), false))
+        }
+        53 -> {
+            pilot mut tag = T_SOME
+            if op == OP_MAKE_OK { tag = T_OK }
+            if op == OP_MAKE_ERR { tag = T_ERR }
+            pilot a = sp - 1
+            pilot b = box_new(tag, vs_t(a), vs_i(a), vs_f(a))
+            vs_t_set(a, tag)
+            vs_i_set(a, b)
+        }
+        54 -> {
+            pilot mut tag = T_SOME
+            if op == OP_MAKE_OK { tag = T_OK }
+            if op == OP_MAKE_ERR { tag = T_ERR }
+            pilot a = sp - 1
+            pilot b = box_new(tag, vs_t(a), vs_i(a), vs_f(a))
+            vs_t_set(a, tag)
+            vs_i_set(a, b)
+        }
+        55 -> {
+            pilot mut tag = T_SOME
+            if op == OP_MAKE_OK { tag = T_OK }
+            if op == OP_MAKE_ERR { tag = T_ERR }
+            pilot a = sp - 1
+            pilot b = box_new(tag, vs_t(a), vs_i(a), vs_f(a))
+            vs_t_set(a, tag)
+            vs_i_set(a, b)
+        }
+        56 -> {
+            -- expr? : unwrap and skip the return path, or fall into it
+            pilot a = sp - 1
+            pilot t = vs_t(a)
+            if t == T_SOME or t == T_OK {
+                pilot q = ob_start(vs_i(a))
+                vs_t_set(a, ar_t(q))
+                vs_i_set(a, ar_i(q))
+                pc = code(pc)
+            } else if t == T_NOBODY or t == T_ERR {
+                pc += 1
+            } else {
+                pilot tn = type_name(t, vs_i(a))
+                curse("? needs a maybe or a result, got {tn}")
+            }
+        }
+        57 -> {
+            -- a or else b
+            pilot a = sp - 1
+            pilot t = vs_t(a)
+            if t == T_SOME or t == T_OK {
+                pilot q = ob_start(vs_i(a))
+                vs_t_set(a, ar_t(q))
+                vs_i_set(a, ar_i(q))
+                pc = code(pc)
+            } else if t == T_NOBODY or t == T_ERR {
+                sp -= 1
+                pc += 1
+            } else {
+                pc = code(pc)
+            }
+        }
+        58 -> {
+            pilot ty = code(pc)
+            pilot n = code(pc + 1)
+            pc += 2
+            new_inst_op(ty, n, pc)
+            pc += n
+        }
+        59 -> {
+            pilot incl = code(pc)
+            pc += 1
+            pilot a = sp - 2
+            pilot b = sp - 1
+            if vs_t(a) != T_INT or vs_t(b) != T_INT {
+                curse("a range needs two ints")
+            } else {
+                pilot id = ob_new(T_RANGE, 0)
+                ob_a_set(id, vs_i(a))
+                ob_b_set(id, vs_i(b))
+                ob_c_set(id, incl)
+                sp -= 2
+                push_v(T_RANGE, id, 0.0)
+            }
+        }
+        60 -> {
+            pilot a = sp - 1
+            if not iterable(vs_t(a)) {
+                pilot tn = type_name(vs_t(a), vs_i(a))
+                curse("a {tn} can't be looped over")
+            }
+        }
+        61 -> {
+            pilot base = fbase
+            pilot it = base + code(pc)
+            pilot idx = base + code(pc + 1)
+            if iter_next(it, idx) { pc += 3 } else { pc = code(pc + 2) }
+        }
+        62 -> {
+            pilot n = code(pc)
+            pc += 1
+            unpack_op(n)
+        }
+        63 -> {
+            pilot a = sp - 2
+            pilot b = sp - 1
+            pilot r = values_equal(vs_t(a), vs_i(a), vs_f(a), vs_t(b), vs_i(b), vs_f(b), 0)
+            sp -= 1
+            set_top_bool(r)
+        }
+        64 -> {
+            pilot incl = code(pc)
+            pc += 1
+            pilot v = sp - 3
+            pilot lo = sp - 2
+            pilot hi = sp - 1
+            pilot mut r = false
+            if is_number(vs_t(v)) {
+                pilot c1 = values_compare(vs_t(v), vs_i(v), vs_f(v), vs_t(lo), vs_i(lo), vs_f(lo))
+                pilot c2 = values_compare(vs_t(v), vs_i(v), vs_f(v), vs_t(hi), vs_i(hi), vs_f(hi))
+                if not cmp_bad {
+                    if incl == 1 { r = c1 >= 0 and c2 <= 0 } else { r = c1 >= 0 and c2 < 0 }
+                }
+            }
+            sp -= 2
+            set_top_bool(r)
+        }
+        65 -> {
+            pilot tag = code(pc)
+            pc += 1
+            set_top_bool(vs_t(sp - 1) == tag)
+        }
+        66 -> {
+            pilot target = code(pc)
+            pc += 1
+            set_top_bool(is_type(vs_t(sp - 1), vs_i(sp - 1), target))
+        }
+        67 -> {
+            pilot seq = code(pc)
+            pilot count = code(pc + 1)
+            pc += 2
+            pilot a = sp - 1
+            pilot t = vs_t(a)
+            pilot mut r = false
+            if seq == 1 and t == T_LIST { r = ob_len(vs_i(a)) == count }
+            if seq == 0 and t == T_TUPLE { r = ob_len(vs_i(a)) == count }
+            set_top_bool(r)
+        }
+        68 -> {
+            pilot a = sp - 1
+            pilot q = ob_start(vs_i(a))
+            vs_t_set(a, ar_t(q))
+            vs_i_set(a, ar_i(q))
+        }
+        69 -> {
+            pilot k = code(pc)
+            pc += 1
+            get_elem_op(k)
+        }
+        70 -> {
+            pilot td = code(pc)
+            pc += 1
+            check_type_op(td)
+        }
+        71 -> {
+            pilot ty = code(pc)
+            pilot member = code(pc + 1)
+            pc += 2
+            pilot e = mt_find(ty, member)
+            if e < 0 {
+                curse("{nm_text[ty_name[ty]]} has no member named {nm_text[member]}")
+            } else {
+                push_v(mt_t[e], mt_i[e], 0.0)
+            }
+        }
+        72 -> {
+            pilot ns = code(pc)
+            pilot member = code(pc + 1)
+            pc += 2
+            if ns_member(ns, member) { push_v(mf_t, mf_i, mf_f) }
+        }
+        73 -> {
+            sp -= 1
+            curse(show(vs_t(sp), vs_i(sp), vs_f(sp), false))
+        }
+        75 -> {
+            pilot n = code(pc)
+            pc += 1
+            text_buf.clear()
+            for each k in 0..n {
+                pilot q = sp - n + k
+                show_into(text_buf, vs_t(q), vs_i(q), vs_f(q), false, 0)
+            }
+            pilot w = text_buf.to_word()
+            sp -= n
+            push_v(T_WORD, str_new(w), 0.0)
+        }
+        79 -> {
+            pilot k = code(pc)
+            pc += 1
+            warn("warning: " + st_text[k_i[k]])
+        }
+        80 -> {
+            -- the end of a script's top level, or give back at top level
+            if fr_host(fp) == FR_MODULE {
+                do_return()
+            } else {
+                sp -= 1
+                rt = vs_t(sp)
+                ri = vs_i(sp)
+                rf = vs_f(sp)
+                vm_status = FKS_DONE
+            }
+        }
+        84 -> {
+            pilot a = sp - 2
+            pilot b = sp - 1
+            push_v(vs_t(a), vs_i(a), vs_f(a))
+            push_v(vs_t(b), vs_i(b), vs_f(b))
+        }
+        85 -> {
+            pilot base = fbase
+            pilot n = base + code(pc)
+            pilot cap = base + code(pc + 1)
+            pc += 2
+            if vs_t(cap) != T_INT {
+                curse("a training arc's max needs an int")
+            } else {
+                vs_i_set(n, vs_i(n) + 1)
+                if vs_i(n) > vs_i(cap) { curse("The training arc ended and you are still weak.") }
+            }
+        }
+        86 -> {
+            pilot base = fbase
+            pilot q = base + code(pc)
+            pilot stp = code(pc + 1)
+            pilot mut step = 1
+            if stp >= 0 {
+                pilot sq = base + stp
+                if vs_t(sq) != T_INT {
+                    curse("a range step must be an int")
+                } else if vs_i(sq) <= 0 {
+                    curse("a range step must be positive, got {vs_i(sq)}")
+                }
+                step = vs_i(sq)
+            }
+            if vm_status == ST_RUN {
+                if vs_i(q) > INT_MAX - step { pc = code(pc + 2) } else {
+                    vs_i_set(q, vs_i(q) + step)
+                    pc += 3
+                }
+            }
+        }
+        87 -> {
+            pilot base = fbase
+            pilot a = base + code(pc)
+            pilot b = base + code(pc + 1)
+            pilot incl = code(pc + 2)
+            if vs_t(a) != T_INT or vs_t(b) != T_INT {
+                pilot an = type_name(vs_t(a), vs_i(a))
+                pilot bn = type_name(vs_t(b), vs_i(b))
+                curse("this loop needs ints, got {an} and {bn}")
+            } else {
+                pilot mut go = vs_i(a) < vs_i(b)
+                if incl == 1 { go = vs_i(a) <= vs_i(b) }
+                if go { pc += 4 } else { pc = code(pc + 3) }
+            }
+        }
+        88 -> {
+            -- a top-level ? that would return: stop like a curse
+            sp -= 1
+            pilot t = vs_t(sp)
+            if t == T_ERR {
+                pilot q = ob_start(vs_i(sp))
+                curse(show(ar_t(q), ar_i(q), ar_f(q), false))
+            } else {
+                curse("? found nobody at the top level")
+            }
+        }
+        89 -> {
+            pilot mi = code(pc)
+            pc += 1
+            use_module(mi)
+        }
+        _ -> { curse("internal: bad opcode {op} at {pc - 1}") }
+    }
+}
+
+-- ── fused instructions: the paths they fall back to ──────────────────────
+-- pushes operand x of a packed instruction (not 0)
+task push_operand(x: int) -> void {
+    if x >= IMM0 and x < LOCAL0 {
+        push_v(T_INT, x - IMM_ZERO, 0.0)
+        give back
+    }
+    pilot mut q = x
+    if x >= LOCAL0 { q = fbase + x - LOCAL0 }
+    if vs_t(q) == T_UNDEF {
+        curse("Nobody named {nm_text[gl_name[q - 1]]} exists. Not in this world line.")
+        give back
+    }
+    push_v(vs_t(q), vs_i(q), vs_f(q))
+}
+
+-- puts operands a and b on the stack as the plain instruction expects them;
+-- depth is sp before the packed instruction popped anything
+task unfuse(a: int, b: int, depth: int) -> bool {
+    sp = depth
+    if a != 0 { push_operand(a) }
+    if b != 0 and vm_status == ST_RUN { push_operand(b) }
+    give back vm_status == ST_RUN
+}
+
+task slow_binary(op: int, a: int, b: int, depth: int) -> void {
+    if unfuse(a, b, depth) { binary(op) }
+}
+
+-- op is 0 .. 5 for == != < <= > >=
+task slow_compare(op: int, a: int, b: int, depth: int) -> void {
+    if not unfuse(a, b, depth) { give back }
+    if op < 2 { equal_op(op == 1) } else { compare_op(OP_EQ + op) }
+}
+
+-- F_INVOKE: a method call that remembers what it found last time. The first
+-- cached int is the receiver's kind (method table version, type, tag), the
+-- second the method: its index, then 1 for a native, 2 for push on a list.
+task invoke_cached(w: int) -> void {
+    pilot argc = (w >> 8) & 262143
+    pilot name = (w >> 26) & 262143
+    pilot at = sp - argc - 1
+    pilot t = vs_t(at)
+    pilot i = vs_i(at)
+    pilot mut key = (mt_version << 32) | t
+    if t == T_INST or t == T_VAR { key = key | (ob_a(i) << 6) }
+    pilot spot = pc
+    pc += 2
+    if code(spot) == key {
+        pilot found = code(spot + 1)
+        pilot how = found & 3
+        if how == 2 {
+            if argc == 1 {
+                list_push(i, vs_t(sp - 1), vs_i(sp - 1), vs_f(sp - 1))
+                sp = at + 1
+                vs_t_set(at, T_NOBODY)
+                vs_i_set(at, 0)
+                give back
+            }
+            call_native(found >> 2, at, argc + 1, at)
+        } else if how == 1 {
+            call_native(found >> 2, at, argc + 1, at)
+        } else {
+            call_func(found >> 2, argc + 1, at, FR_NORMAL)
+        }
+        give back
+    }
+    if t != T_NS and t != T_TYPE {
+        pilot mut plain = true
+        -- a field holding a task wins over a method: never cached
+        if t == T_INST or t == T_VAR { plain = type_field_index(ob_a(i), name) < 0 }
+        if plain and find_method(t, i, name) {
+            if mf_t == T_NATIVE {
+                pilot mut how = 1
+                if t == T_LIST and nt_code[mf_i] == NAT_LIST_PUSH { how = 2 }
+                code_set(spot + 1, (mf_i << 2) | how)
+                code_set(spot, key)
+            } else if mf_t == T_FUNC and pr_self[ob_a(mf_i)] == 1 {
+                code_set(spot + 1, mf_i << 2)
+                code_set(spot, key)
+            }
+        }
+    }
+    invoke_at(at, name, argc, FR_NORMAL)
+}
+
+-- F_NEW: the fields' values are on the stack
+task new_fused(w: int) -> void {
+    pilot n = (w >> 8) & 262143
+    pilot ty = (w >> 26) & 262143
+    pilot flags = w >> 44
+    pilot mut kind = T_INST
+    if flags & 1 == 1 { kind = T_VAR }
+    pilot id = ob_new(kind, n)
+    ob_a_set(id, ty)
+    ob_len_set(id, n)
+    pilot s = ob_start(id)
+    pilot from = sp - n
+    for each k in 0..n {
+        pilot mut to = s + k
+        if flags > 1 { to = s + code(pc + k) }
+        ar_t_set(to, vs_t(from + k))
+        ar_i_set(to, vs_i(from + k))
+    }
+    if flags > 1 { pc += n }
+    sp = from + 1
+    vs_t_set(from, kind)
+    vs_i_set(from, id)
+}
+
+-- the loop bounds of a counted for each
+task loop_curse(a: int, b: int) -> void {
+    pilot qa = fbase + a - LOCAL0
+    pilot qb = fbase + b - LOCAL0
+    pilot an = type_name(vs_t(qa), vs_i(qa))
+    pilot bn = type_name(vs_t(qb), vs_i(qb))
+    curse("this loop needs ints, got {an} and {bn}")
+}
+
+-- a[b] = c when the fast path doesn't apply; c is a source operand
+task set_index_slow(a: int, b: int, c: int, depth: int) -> void {
+    if not unfuse(a, b, depth) { give back }
+    if c != 0 { push_operand(c) }
+    if vm_status == ST_RUN { set_index_op() }
+}
+
+-- The VM: packed instructions here, plain ones in run_plain.
 task vm_loop() -> int {
     vm_status = ST_RUN
     repeat while vm_status == ST_RUN {
@@ -4854,575 +5614,543 @@ task vm_loop() -> int {
                 break
             }
         }
-        pilot op = cd[pc]
+        pilot w = code(pc)
         pc += 1
+        if w < F_FIRST {
+            run_plain(w)
+            continue
+        }
+        pilot op = w & 255
+        if op >= F_JUMP {
+            -- one operand, from bit 8
+            if op == F_JUMP {
+                pc = w >> 8
+                continue
+            }
+            if op == F_CALL {
+                pilot n = w >> 8
+                pilot at = sp - n - 1
+                if vs_t(at) == T_FUNC { call_func(vs_i(at), n, at, FR_NORMAL) } else { call_value(at, n) }
+                continue
+            }
+            if op == F_POPN {
+                sp -= w >> 8
+                continue
+            }
+            if op == F_INVOKE {
+                invoke_cached(w)
+                continue
+            }
+            if op == F_NEW {
+                new_fused(w)
+                continue
+            }
+            pilot q = sp - 1
+            if vs_t(q) == T_BOOL {
+                sp = q
+                if op == F_JUMP_IF_FALSE {
+                    if vs_i(q) == 0 { pc = w >> 8 }
+                } else {
+                    if vs_i(q) != 0 { pc = w >> 8 }
+                }
+            } else {
+                need_bool(q, "a condition")
+            }
+            continue
+        }
+
+        -- the operands: where they live, their tags and their ints
+        pilot a = (w >> 8) & 262143
+        pilot b = (w >> 26) & 262143
+        pilot depth = sp
+        pilot mut qb = b
+        pilot mut tb = T_INT
+        pilot mut xb = b - IMM_ZERO
+        if op < F_GET_FIELD or op == F_SET_FIELD or op >= F_LOOP_LT {
+            if b < IMM0 or b >= LOCAL0 {
+                if b >= LOCAL0 {
+                    qb = fbase + b - LOCAL0
+                } else if b == 0 {
+                    sp -= 1
+                    qb = sp
+                }
+                tb = vs_t(qb)
+                xb = vs_i(qb)
+            }
+        }
+        pilot mut qa = a
+        pilot mut ta = T_INT
+        pilot mut xa = a - IMM_ZERO
+        if a < IMM0 or a >= LOCAL0 {
+            if a >= LOCAL0 {
+                qa = fbase + a - LOCAL0
+            } else if a == 0 {
+                sp -= 1
+                qa = sp
+            }
+            ta = vs_t(qa)
+            xa = vs_i(qa)
+        }
+
+        -- the result, for the instructions that have one: tag -1 = none
+        pilot mut tr = 0 - 1
+        pilot mut xr = 0
+        pilot mut nr = 0.0
         when op {
-            1 -> {
-                pilot k = cd[pc]
-                pc += 1
-                push_v(k_t[k], k_i[k], k_f[k])
+            100 -> {
+                -- F_ADD
+                if ta == T_INT and tb == T_INT {
+                    if (xb >= 0 and xa <= INT_MAX - xb) or (xb < 0 and xa >= INT_MIN - xb) {
+                        tr = T_INT
+                        xr = xa + xb
+                    }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_NUM
+                    nr = vs_f(qa) + vs_f(qb)
+                }
+                if tr < 0 { slow_binary(OP_ADD, a, b, depth) }
             }
-            2 -> { push_v(T_NOBODY, 0, 0.0) }
-            3 -> { push_v(T_BOOL, 1, 0.0) }
-            4 -> { push_v(T_BOOL, 0, 0.0) }
-            5 -> { sp -= 1 }
-            6 -> { push_v(vs_t[sp - 1], vs_i[sp - 1], vs_f[sp - 1]) }
-            7 -> {
-                pilot a = sp - 1
-                pilot b = sp - 2
-                pilot t = vs_t[a]
-                pilot i = vs_i[a]
-                pilot f = vs_f[a]
-                vs_t[a] = vs_t[b]
-                vs_i[a] = vs_i[b]
-                vs_f[a] = vs_f[b]
-                vs_t[b] = t
-                vs_i[b] = i
-                vs_f[b] = f
+            101 -> {
+                -- F_SUB
+                if ta == T_INT and tb == T_INT {
+                    if (xb >= 0 and xa >= INT_MIN + xb) or (xb < 0 and xa <= INT_MAX + xb) {
+                        tr = T_INT
+                        xr = xa - xb
+                    }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_NUM
+                    nr = vs_f(qa) - vs_f(qb)
+                }
+                if tr < 0 { slow_binary(OP_SUB, a, b, depth) }
             }
-            8 -> {
-                pilot q = fr_base[fp] + cd[pc]
-                pc += 1
-                push_v(vs_t[q], vs_i[q], vs_f[q])
+            102 -> {
+                -- F_MUL: products of 31-bit ints can't overflow
+                if ta == T_INT and tb == T_INT {
+                    if xa < 2147483648 and xa > 0 - 2147483648 and xb < 2147483648 and xb > 0 - 2147483648 {
+                        tr = T_INT
+                        xr = xa * xb
+                    }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_NUM
+                    nr = vs_f(qa) * vs_f(qb)
+                }
+                if tr < 0 { slow_binary(OP_MUL, a, b, depth) }
             }
-            9 -> {
-                pilot q = fr_base[fp] + cd[pc]
-                pc += 1
-                sp -= 1
-                vs_t[q] = vs_t[sp]
-                vs_i[q] = vs_i[sp]
-                vs_f[q] = vs_f[sp]
+            103 -> {
+                -- F_DIV: a positive divisor can neither trap nor overflow
+                if ta == T_INT and tb == T_INT {
+                    if xb > 0 {
+                        tr = T_INT
+                        xr = xa / xb
+                    }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_NUM
+                    nr = vs_f(qa) / vs_f(qb)
+                }
+                if tr < 0 { slow_binary(OP_DIV, a, b, depth) }
             }
-            10 -> {
-                pilot g = cd[pc]
-                pc += 1
-                if gl_def[g] == 0 {
-                    curse("Nobody named {nm_text[gl_name[g]]} exists. Not in this world line.")
+            104 -> {
+                -- F_MOD
+                if ta == T_INT and tb == T_INT and xb > 0 {
+                    tr = T_INT
+                    xr = xa % xb
                 } else {
-                    push_v(gl_t[g], gl_i[g], gl_f[g])
+                    slow_binary(OP_MOD, a, b, depth)
                 }
             }
-            11 -> {
-                pilot g = cd[pc]
-                pc += 1
-                sp -= 1
-                global_set(g, vs_t[sp], vs_i[sp], vs_f[sp])
-            }
-            12 -> {
-                pilot u = ar_i[ob_start[fr_clo[fp]] + cd[pc]]
-                pc += 1
-                if ob_c[u] == 1 {
-                    pilot q = ob_b[u]
-                    push_v(vs_t[q], vs_i[q], vs_f[q])
+            105 -> {
+                -- F_CMP: ==
+                if ta == T_INT and tb == T_INT {
+                    tr = T_BOOL
+                    if xa == xb { xr = 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_BOOL
+                    if vs_f(qa) == vs_f(qb) { xr = 1 }
                 } else {
-                    pilot q = ob_start[u]
-                    push_v(ar_t[q], ar_i[q], ar_f[q])
+                    slow_compare(0, a, b, depth)
                 }
             }
-            13 -> {
-                pilot u = ar_i[ob_start[fr_clo[fp]] + cd[pc]]
-                pc += 1
-                sp -= 1
-                if ob_c[u] == 1 {
-                    pilot q = ob_b[u]
-                    vs_t[q] = vs_t[sp]
-                    vs_i[q] = vs_i[sp]
-                    vs_f[q] = vs_f[sp]
+            106 -> {
+                -- F_CMP: !=
+                if ta == T_INT and tb == T_INT {
+                    tr = T_BOOL
+                    if xa != xb { xr = 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_BOOL
+                    if vs_f(qa) != vs_f(qb) { xr = 1 }
                 } else {
-                    slot_set(ob_start[u], vs_t[sp], vs_i[sp], vs_f[sp])
+                    slow_compare(1, a, b, depth)
                 }
             }
-            14 -> {
-                close_upvalues(fr_base[fp] + cd[pc])
-                pc += 1
-            }
-            15 -> {
-                sp -= cd[pc]
-                pc += 1
-            }
-            16 -> {
-                pilot n = cd[pc]
-                pc += 1
-                pilot top = sp - 1
-                pilot to = sp - 1 - n
-                vs_t[to] = vs_t[top]
-                vs_i[to] = vs_i[top]
-                vs_f[to] = vs_f[top]
-                sp -= n
-            }
-            17 -> { pc = cd[pc] }
-            18 -> {
-                pilot a = sp - 1
-                if need_bool(a, "a condition") {
-                    sp -= 1
-                    if vs_i[a] == 0 { pc = cd[pc] } else { pc += 1 }
+            107 -> {
+                -- F_CMP: <
+                if ta == T_INT and tb == T_INT {
+                    tr = T_BOOL
+                    if xa < xb { xr = 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_BOOL
+                    if vs_f(qa) < vs_f(qb) { xr = 1 }
+                } else {
+                    slow_compare(2, a, b, depth)
                 }
             }
-            19 -> {
-                -- and
-                pilot a = sp - 1
-                if need_bool(a, "and") {
-                    if vs_i[a] == 0 {
-                        pc = cd[pc]
+            108 -> {
+                -- F_CMP: <=
+                if ta == T_INT and tb == T_INT {
+                    tr = T_BOOL
+                    if xa <= xb { xr = 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_BOOL
+                    if not (vs_f(qa) > vs_f(qb)) { xr = 1 }
+                } else {
+                    slow_compare(3, a, b, depth)
+                }
+            }
+            109 -> {
+                -- F_CMP: >
+                if ta == T_INT and tb == T_INT {
+                    tr = T_BOOL
+                    if xa > xb { xr = 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_BOOL
+                    if vs_f(qa) > vs_f(qb) { xr = 1 }
+                } else {
+                    slow_compare(4, a, b, depth)
+                }
+            }
+            110 -> {
+                -- F_CMP: >=
+                if ta == T_INT and tb == T_INT {
+                    tr = T_BOOL
+                    if xa >= xb { xr = 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    tr = T_BOOL
+                    if not (vs_f(qa) < vs_f(qb)) { xr = 1 }
+                } else {
+                    slow_compare(5, a, b, depth)
+                }
+            }
+            111 -> {
+                -- F_CMP_JUMP: ==
+                if ta == T_INT and tb == T_INT {
+                    pilot j = code(pc)
+                    if (xa == xb) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    pilot j = code(pc)
+                    if (vs_f(qa) == vs_f(qb)) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else {
+                    slow_compare(0, a, b, depth)
+                }
+            }
+            112 -> {
+                -- F_CMP_JUMP: !=
+                if ta == T_INT and tb == T_INT {
+                    pilot j = code(pc)
+                    if (xa != xb) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    pilot j = code(pc)
+                    if (vs_f(qa) != vs_f(qb)) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else {
+                    slow_compare(1, a, b, depth)
+                }
+            }
+            113 -> {
+                -- F_CMP_JUMP: <
+                if ta == T_INT and tb == T_INT {
+                    pilot j = code(pc)
+                    if (xa < xb) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    pilot j = code(pc)
+                    if (vs_f(qa) < vs_f(qb)) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else {
+                    slow_compare(2, a, b, depth)
+                }
+            }
+            114 -> {
+                -- F_CMP_JUMP: <=
+                if ta == T_INT and tb == T_INT {
+                    pilot j = code(pc)
+                    if (xa <= xb) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    pilot j = code(pc)
+                    if (not (vs_f(qa) > vs_f(qb))) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else {
+                    slow_compare(3, a, b, depth)
+                }
+            }
+            115 -> {
+                -- F_CMP_JUMP: >
+                if ta == T_INT and tb == T_INT {
+                    pilot j = code(pc)
+                    if (xa > xb) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    pilot j = code(pc)
+                    if (vs_f(qa) > vs_f(qb)) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else {
+                    slow_compare(4, a, b, depth)
+                }
+            }
+            116 -> {
+                -- F_CMP_JUMP: >=
+                if ta == T_INT and tb == T_INT {
+                    pilot j = code(pc)
+                    if (xa >= xb) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else if ta == T_NUM and tb == T_NUM {
+                    pilot j = code(pc)
+                    if (not (vs_f(qa) < vs_f(qb))) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                } else {
+                    slow_compare(5, a, b, depth)
+                }
+            }
+            117 -> {
+                -- F_INDEX
+                pilot mut hit = false
+                if ta == T_LIST and tb == T_INT {
+                    if xb >= 0 and xb < ob_len(xa) {
+                        pilot q = ob_start(xa) + xb
+                        hit = true
+                        tr = ar_t(q)
+                        xr = ar_i(q)
+                        if tr == T_NUM { nr = ar_f(q) }
+                    }
+                }
+                if not hit {
+                    if unfuse(a, b, depth) { index_op() }
+                }
+            }
+            118 -> {
+                -- F_SET_INDEX: a[b] = c, where c is a source
+                pilot c = w >> 44
+                pilot mut hit = false
+                if c != 0 and ta == T_LIST and tb == T_INT {
+                    if xb >= 0 and xb < ob_len(xa) {
+                        pilot q = ob_start(xa) + xb
+                        if c >= IMM0 and c < LOCAL0 {
+                            hit = true
+                            ar_t_set(q, T_INT)
+                            ar_i_set(q, c - IMM_ZERO)
+                        } else {
+                            pilot mut v = c
+                            if c >= LOCAL0 { v = fbase + c - LOCAL0 }
+                            pilot tv = vs_t(v)
+                            if tv != T_UNDEF {
+                                hit = true
+                                ar_t_set(q, tv)
+                                ar_i_set(q, vs_i(v))
+                            }
+                        }
+                    }
+                }
+                if not hit { set_index_slow(a, b, c, depth) }
+            }
+            119 -> {
+                -- F_GET_FIELD: b is the field's name; the next int caches
+                -- type * 65536 + field + 1
+                pilot mut fi = 0 - 1
+                if ta == T_INST or ta == T_VAR {
+                    pilot ty = ob_a(xa)
+                    pilot seen = code(pc)
+                    if seen >> 16 == ty and seen != 0 {
+                        fi = (seen & 65535) - 1
                     } else {
-                        sp -= 1
+                        fi = type_field_index(ty, b)
+                        if fi >= 0 and fi < 65535 { code_set(pc, ty * 65536 + fi + 1) }
+                    }
+                }
+                pc += 1
+                if fi >= 0 {
+                    pilot q = ob_start(xa) + fi
+                    tr = ar_t(q)
+                    xr = ar_i(q)
+                    if tr == T_NUM { nr = ar_f(q) }
+                } else {
+                    if unfuse(a, 0, depth) { get_field_op(b) }
+                }
+            }
+            120 -> {
+                -- F_SET_FIELD: a.c = b, with the same cache
+                pilot name = w >> 44
+                pilot mut fi = 0 - 1
+                if (ta == T_INST or ta == T_VAR) and tb != T_UNDEF {
+                    pilot ty = ob_a(xa)
+                    pilot seen = code(pc)
+                    if seen >> 16 == ty and seen != 0 {
+                        fi = (seen & 65535) - 1
+                    } else {
+                        fi = type_field_index(ty, name)
+                        if fi >= 0 and fi < 65535 { code_set(pc, ty * 65536 + fi + 1) }
+                    }
+                }
+                pc += 1
+                if fi >= 0 {
+                    pilot q = ob_start(xa) + fi
+                    ar_t_set(q, tb)
+                    ar_i_set(q, xb)
+                } else {
+                    if unfuse(a, b, depth) { set_field_op(name) }
+                }
+            }
+            121 -> {
+                -- F_PUSH
+                if ta == T_UNDEF {
+                    push_operand(a)
+                } else {
+                    vs_t_set(sp, ta)
+                    vs_i_set(sp, xa)
+                    sp += 1
+                }
+            }
+            122 -> {
+                -- F_PUSH2
+                if ta == T_UNDEF {
+                    push_operand(a)
+                } else {
+                    vs_t_set(sp, ta)
+                    vs_i_set(sp, xa)
+                    sp += 1
+                    push_operand(b)
+                }
+            }
+            123 -> {
+                -- F_MOVE: a to c
+                pilot c = w >> 44
+                pilot mut q = c
+                if c >= LOCAL0 { q = fbase + c - LOCAL0 }
+                if ta == T_UNDEF {
+                    push_operand(a)
+                } else {
+                    vs_t_set(q, ta)
+                    vs_i_set(q, xa)
+                }
+            }
+            124 -> {
+                -- F_RETURN
+                if ta == T_UNDEF {
+                    push_operand(a)
+                } else {
+                    if open_upv.length() > 0 { close_upvalues(fbase) }
+                    if fr_host(fp) == FR_NORMAL {
+                        pc = fr_pc(fp)
+                        pilot q = fr_ret(fp)
+                        fp -= 1
+                        if fp >= 0 { fbase = fr_base(fp) }
+                        vs_t_set(q, ta)
+                        vs_i_set(q, xa)
+                        sp = q + 1
+                    } else {
+                        if a != 0 { push_operand(a) } else { sp = depth }
+                        do_return()
+                    }
+                }
+            }
+            125 -> {
+                -- F_LOOP_LT
+                if ta == T_INT and tb == T_INT {
+                    if xa < xb { pc += 1 } else { pc = code(pc) >> 8 }
+                } else {
+                    loop_curse(a, b)
+                }
+            }
+            126 -> {
+                -- F_LOOP_LE
+                if ta == T_INT and tb == T_INT {
+                    if xa <= xb { pc += 1 } else { pc = code(pc) >> 8 }
+                } else {
+                    loop_curse(a, b)
+                }
+            }
+            127 -> {
+                -- F_NEXT_LT: a += 1, then the body again or on to the exit
+                if ta != T_INT or tb != T_INT {
+                    loop_curse(a, b)
+                } else {
+                    if xa < xb { vs_i_set(qa, xa + 1) }
+                    if xa < xb - 1 { pc = code(pc) >> 8 } else { pc += 1 }
+                }
+            }
+            128 -> {
+                -- F_NEXT_LE
+                if ta != T_INT or tb != T_INT {
+                    loop_curse(a, b)
+                } else if xa < xb {
+                    vs_i_set(qa, xa + 1)
+                    pc = code(pc) >> 8
+                } else {
+                    pc += 1
+                }
+            }
+            129 -> {
+                -- F_ITER: pushes the next element, or jumps out
+                if ta == T_LIST {
+                    if xb < ob_len(xa) {
+                        pilot q = ob_start(xa) + xb
+                        vs_i_set(qb, xb + 1)
+                        vs_t_set(sp, ar_t(q))
+                        vs_i_set(sp, ar_i(q))
+                        sp += 1
                         pc += 1
-                    }
-                }
-            }
-            20 -> {
-                -- or
-                pilot a = sp - 1
-                if need_bool(a, "or") {
-                    if vs_i[a] == 1 {
-                        pc = cd[pc]
                     } else {
-                        sp -= 1
-                        pc += 1
+                        pc = code(pc) >> 8
                     }
-                }
-            }
-            21 -> {
-                pilot n = cd[pc]
-                pc += 1
-                call_value(sp - n - 1, n)
-            }
-            22 -> {
-                pilot name = cd[pc]
-                pilot n = cd[pc + 1]
-                pc += 2
-                invoke_at(sp - n - 1, name, n, FR_NORMAL)
-            }
-            23 -> { do_return() }
-            24 -> { make_closure() }
-            25 -> { binary(op) }
-            26 -> { binary(op) }
-            27 -> { binary(op) }
-            28 -> { binary(op) }
-            29 -> { binary(op) }
-            30 -> { binary(op) }
-            39 -> { binary(op) }
-            40 -> { binary(op) }
-            41 -> { binary(op) }
-            42 -> { binary(op) }
-            43 -> { binary(op) }
-            31 -> {
-                pilot a = sp - 1
-                pilot t = vs_t[a]
-                if t == T_INT {
-                    if vs_i[a] == INT_MIN {
-                        curse("integer overflow in -({vs_i[a]})")
-                    } else {
-                        vs_i[a] = 0 - vs_i[a]
-                    }
-                } else if t == T_NUM {
-                    vs_f[a] = 0.0 - vs_f[a]
-                } else if (t == T_INST or t == T_VAR) and find_method(t, vs_i[a], name_id("neg")) and mf_t == T_FUNC {
-                    call_func(mf_i, 1, a, FR_NORMAL)
-                } else {
-                    pilot tn = type_name(t, vs_i[a])
-                    curse("can't negate a {tn}")
-                }
-            }
-            32 -> {
-                pilot a = sp - 1
-                if need_bool(a, "not") { set_top_bool(vs_i[a] == 0) }
-            }
-            33 -> { equal_op(false) }
-            34 -> { equal_op(true) }
-            35 -> { compare_op(op) }
-            36 -> { compare_op(op) }
-            37 -> { compare_op(op) }
-            38 -> { compare_op(op) }
-            44 -> {
-                pilot a = sp - 1
-                if vs_t[a] != T_INT {
-                    curse("~ works on ints only")
-                } else {
-                    vs_i[a] = 0 - vs_i[a] - 1
-                }
-            }
-            45 -> {
-                pilot n = cd[pc]
-                pc += 1
-                pilot id = list_from_stack(n)
-                sp -= n
-                push_v(T_LIST, id, 0.0)
-            }
-            46 -> {
-                pilot n = cd[pc]
-                pc += 1
-                pilot id = map_new(n)
-                pilot s0 = sp - n * 2
-                pilot mut good = true
-                for each k in 0..n {
-                    pilot kq = s0 + k * 2
-                    if not key_ok(vs_t[kq]) {
-                        curse("map keys are words, ints or bools")
-                        good = false
-                        break
-                    }
-                    map_set(id, vs_t[kq], vs_i[kq], vs_f[kq], vs_t[kq + 1], vs_i[kq + 1], vs_f[kq + 1])
-                }
-                if good {
-                    sp = s0
-                    push_v(T_MAP, id, 0.0)
-                }
-            }
-            47 -> {
-                pilot n = cd[pc]
-                pc += 1
-                pilot id = tuple_new(n)
-                pilot s = ob_start[id]
-                for each k in 0..n {
-                    pilot q = sp - n + k
-                    slot_set(s + k, vs_t[q], vs_i[q], vs_f[q])
-                }
-                sp -= n
-                push_v(T_TUPLE, id, 0.0)
-            }
-            48 -> { index_op() }
-            49 -> { set_index_op() }
-            50 -> {
-                pilot name = cd[pc]
-                pc += 1
-                get_field_op(name)
-            }
-            51 -> {
-                pilot name = cd[pc]
-                pc += 1
-                set_field_op(name)
-            }
-            52 -> {
-                sp -= 1
-                emit_line(show(vs_t[sp], vs_i[sp], vs_f[sp], false))
-            }
-            53 -> {
-                pilot mut tag = T_SOME
-                if op == OP_MAKE_OK { tag = T_OK }
-                if op == OP_MAKE_ERR { tag = T_ERR }
-                pilot a = sp - 1
-                pilot b = box_new(tag, vs_t[a], vs_i[a], vs_f[a])
-                vs_t[a] = tag
-                vs_i[a] = b
-                vs_f[a] = 0.0
-            }
-            54 -> {
-                pilot mut tag = T_SOME
-                if op == OP_MAKE_OK { tag = T_OK }
-                if op == OP_MAKE_ERR { tag = T_ERR }
-                pilot a = sp - 1
-                pilot b = box_new(tag, vs_t[a], vs_i[a], vs_f[a])
-                vs_t[a] = tag
-                vs_i[a] = b
-                vs_f[a] = 0.0
-            }
-            55 -> {
-                pilot mut tag = T_SOME
-                if op == OP_MAKE_OK { tag = T_OK }
-                if op == OP_MAKE_ERR { tag = T_ERR }
-                pilot a = sp - 1
-                pilot b = box_new(tag, vs_t[a], vs_i[a], vs_f[a])
-                vs_t[a] = tag
-                vs_i[a] = b
-                vs_f[a] = 0.0
-            }
-            56 -> {
-                -- expr? : unwrap and skip the return path, or fall into it
-                pilot a = sp - 1
-                pilot t = vs_t[a]
-                if t == T_SOME or t == T_OK {
-                    pilot q = ob_start[vs_i[a]]
-                    vs_t[a] = ar_t[q]
-                    vs_i[a] = ar_i[q]
-                    vs_f[a] = ar_f[q]
-                    pc = cd[pc]
-                } else if t == T_NOBODY or t == T_ERR {
+                } else if iter_next(qa, qb) {
                     pc += 1
                 } else {
-                    pilot tn = type_name(t, vs_i[a])
-                    curse("? needs a maybe or a result, got {tn}")
+                    pc = code(pc) >> 8
                 }
             }
-            57 -> {
-                -- a or else b
-                pilot a = sp - 1
-                pilot t = vs_t[a]
-                if t == T_SOME or t == T_OK {
-                    pilot q = ob_start[vs_i[a]]
-                    vs_t[a] = ar_t[q]
-                    vs_i[a] = ar_i[q]
-                    vs_f[a] = ar_f[q]
-                    pc = cd[pc]
-                } else if t == T_NOBODY or t == T_ERR {
-                    sp -= 1
-                    pc += 1
-                } else {
-                    pc = cd[pc]
-                }
-            }
-            58 -> {
-                pilot ty = cd[pc]
-                pilot n = cd[pc + 1]
-                pc += 2
-                new_inst_op(ty, n, pc)
-                pc += n
-            }
-            59 -> {
-                pilot incl = cd[pc]
+            _ -> { curse("internal: bad instruction {op} at {pc - 1}") }
+        }
+
+        if tr >= 0 {
+            pilot c = w >> 44
+            pilot mut q = c
+            if c == 0 {
+                q = sp
+                sp += 1
+            } else {
+                -- skips the F_MOVE that would take the slow path's result
                 pc += 1
-                pilot a = sp - 2
-                pilot b = sp - 1
-                if vs_t[a] != T_INT or vs_t[b] != T_INT {
-                    curse("a range needs two ints")
-                } else {
-                    pilot id = ob_new(T_RANGE, 0)
-                    ob_a[id] = vs_i[a]
-                    ob_b[id] = vs_i[b]
-                    ob_c[id] = incl
-                    sp -= 2
-                    push_v(T_RANGE, id, 0.0)
-                }
+                if c >= LOCAL0 { q = fbase + c - LOCAL0 }
             }
-            60 -> {
-                pilot a = sp - 1
-                if not iterable(vs_t[a]) {
-                    pilot tn = type_name(vs_t[a], vs_i[a])
-                    curse("a {tn} can't be looped over")
-                }
-            }
-            61 -> {
-                pilot base = fr_base[fp]
-                pilot it = base + cd[pc]
-                pilot idx = base + cd[pc + 1]
-                if iter_next(it, idx) { pc += 3 } else { pc = cd[pc + 2] }
-            }
-            62 -> {
-                pilot n = cd[pc]
-                pc += 1
-                unpack_op(n)
-            }
-            63 -> {
-                pilot a = sp - 2
-                pilot b = sp - 1
-                pilot r = values_equal(vs_t[a], vs_i[a], vs_f[a], vs_t[b], vs_i[b], vs_f[b], 0)
-                sp -= 1
-                set_top_bool(r)
-            }
-            64 -> {
-                pilot incl = cd[pc]
-                pc += 1
-                pilot v = sp - 3
-                pilot lo = sp - 2
-                pilot hi = sp - 1
-                pilot mut r = false
-                if is_number(vs_t[v]) {
-                    pilot c1 = values_compare(vs_t[v], vs_i[v], vs_f[v], vs_t[lo], vs_i[lo], vs_f[lo])
-                    pilot c2 = values_compare(vs_t[v], vs_i[v], vs_f[v], vs_t[hi], vs_i[hi], vs_f[hi])
-                    if not cmp_bad {
-                        if incl == 1 { r = c1 >= 0 and c2 <= 0 } else { r = c1 >= 0 and c2 < 0 }
-                    }
-                }
-                sp -= 2
-                set_top_bool(r)
-            }
-            65 -> {
-                pilot tag = cd[pc]
-                pc += 1
-                set_top_bool(vs_t[sp - 1] == tag)
-            }
-            66 -> {
-                pilot target = cd[pc]
-                pc += 1
-                set_top_bool(is_type(vs_t[sp - 1], vs_i[sp - 1], target))
-            }
-            67 -> {
-                pilot seq = cd[pc]
-                pilot count = cd[pc + 1]
-                pc += 2
-                pilot a = sp - 1
-                pilot t = vs_t[a]
-                pilot mut r = false
-                if seq == 1 and t == T_LIST { r = ob_len[vs_i[a]] == count }
-                if seq == 0 and t == T_TUPLE { r = ob_len[vs_i[a]] == count }
-                set_top_bool(r)
-            }
-            68 -> {
-                pilot a = sp - 1
-                pilot q = ob_start[vs_i[a]]
-                vs_t[a] = ar_t[q]
-                vs_i[a] = ar_i[q]
-                vs_f[a] = ar_f[q]
-            }
-            69 -> {
-                pilot k = cd[pc]
-                pc += 1
-                get_elem_op(k)
-            }
-            70 -> {
-                pilot td = cd[pc]
-                pc += 1
-                check_type_op(td)
-            }
-            71 -> {
-                pilot ty = cd[pc]
-                pilot member = cd[pc + 1]
-                pc += 2
-                pilot e = mt_find(ty, member)
-                if e < 0 {
-                    curse("{nm_text[ty_name[ty]]} has no member named {nm_text[member]}")
-                } else {
-                    push_v(mt_t[e], mt_i[e], 0.0)
-                }
-            }
-            72 -> {
-                pilot ns = cd[pc]
-                pilot member = cd[pc + 1]
-                pc += 2
-                if ns_member(ns, member) { push_v(mf_t, mf_i, mf_f) }
-            }
-            73 -> {
-                sp -= 1
-                curse(show(vs_t[sp], vs_i[sp], vs_f[sp], false))
-            }
-            75 -> {
-                pilot n = cd[pc]
-                pc += 1
-                pilot mut b = ByteBuffer::with_capacity(64)
-                for each k in 0..n {
-                    pilot q = sp - n + k
-                    show_into(b, vs_t[q], vs_i[q], vs_f[q], false, 0)
-                }
-                pilot w = b.to_word()
-                b.release()
-                sp -= n
-                push_v(T_WORD, str_new(w), 0.0)
-            }
-            79 -> {
-                pilot k = cd[pc]
-                pc += 1
-                warn("warning: " + st_text[k_i[k]])
-            }
-            80 -> {
-                -- the end of a script's top level, or give back at top level
-                if fr_host[fp] == FR_MODULE {
-                    do_return()
-                } else {
-                    sp -= 1
-                    rt = vs_t[sp]
-                    ri = vs_i[sp]
-                    rf = vs_f[sp]
-                    vm_status = FKS_DONE
-                }
-            }
-            84 -> {
-                pilot a = sp - 2
-                pilot b = sp - 1
-                push_v(vs_t[a], vs_i[a], vs_f[a])
-                push_v(vs_t[b], vs_i[b], vs_f[b])
-            }
-            85 -> {
-                pilot base = fr_base[fp]
-                pilot n = base + cd[pc]
-                pilot cap = base + cd[pc + 1]
-                pc += 2
-                if vs_t[cap] != T_INT {
-                    curse("a training arc's max needs an int")
-                } else {
-                    vs_i[n] += 1
-                    if vs_i[n] > vs_i[cap] { curse("The training arc ended and you are still weak.") }
-                }
-            }
-            86 -> {
-                pilot base = fr_base[fp]
-                pilot q = base + cd[pc]
-                pilot stp = cd[pc + 1]
-                pilot mut step = 1
-                if stp >= 0 {
-                    pilot sq = base + stp
-                    if vs_t[sq] != T_INT {
-                        curse("a range step must be an int")
-                    } else if vs_i[sq] <= 0 {
-                        curse("a range step must be positive, got {vs_i[sq]}")
-                    }
-                    step = vs_i[sq]
-                }
-                if vm_status == ST_RUN {
-                    if vs_i[q] > INT_MAX - step { pc = cd[pc + 2] } else {
-                        vs_i[q] += step
-                        pc += 3
-                    }
-                }
-            }
-            87 -> {
-                pilot base = fr_base[fp]
-                pilot a = base + cd[pc]
-                pilot b = base + cd[pc + 1]
-                pilot incl = cd[pc + 2]
-                if vs_t[a] != T_INT or vs_t[b] != T_INT {
-                    pilot an = type_name(vs_t[a], vs_i[a])
-                    pilot bn = type_name(vs_t[b], vs_i[b])
-                    curse("this loop needs ints, got {an} and {bn}")
-                } else {
-                    pilot mut go = vs_i[a] < vs_i[b]
-                    if incl == 1 { go = vs_i[a] <= vs_i[b] }
-                    if go { pc += 4 } else { pc = cd[pc + 3] }
-                }
-            }
-            88 -> {
-                -- a top-level ? that would return: stop like a curse
-                sp -= 1
-                pilot t = vs_t[sp]
-                if t == T_ERR {
-                    pilot q = ob_start[vs_i[sp]]
-                    curse(show(ar_t[q], ar_i[q], ar_f[q], false))
-                } else {
-                    curse("? found nobody at the top level")
-                }
-            }
-            89 -> {
-                pilot mi = cd[pc]
-                pc += 1
-                use_module(mi)
-            }
-            _ -> { curse("internal: bad opcode {op} at {pc - 1}") }
+            vs_t_set(q, tr)
+            if tr == T_NUM { vs_f_set(q, nr) } else { vs_i_set(q, xr) }
         }
     }
     give back vm_status
 }
 
 task make_closure() -> void {
-    pilot proto = cd[pc]
-    pilot nup = cd[pc + 1]
-    pilot copy_mode = cd[pc + 2] == 1
+    pilot proto = code(pc)
+    pilot nup = code(pc + 1)
+    pilot copy_mode = code(pc + 2) == 1
     pc += 3
     pilot f = ob_new(T_FUNC, nup)
-    ob_a[f] = proto
-    ob_len[f] = nup
-    pilot s = ob_start[f]
-    pilot base = fr_base[fp]
-    pilot enclosing = fr_clo[fp]
+    ob_a_set(f, proto)
+    ob_len_set(f, nup)
+    pilot s = ob_start(f)
+    pilot base = fbase
+    pilot enclosing = fr_clo(fp)
     for each k in 0..nup {
-        pilot is_local = cd[pc]
-        pilot idx = cd[pc + 1]
+        pilot is_local = code(pc)
+        pilot idx = code(pc + 1)
         pc += 2
         pilot mut u = 0
         if is_local == 1 {
             pilot at = base + idx
             if copy_mode {
-                if at < sp { u = closed_upvalue(vs_t[at], vs_i[at], vs_f[at]) } else { u = closed_upvalue(T_NOBODY, 0, 0.0) }
+                if at < sp { u = closed_upvalue(vs_t(at), vs_i(at), vs_f(at)) } else { u = closed_upvalue(T_NOBODY, 0, 0.0) }
             } else {
                 u = capture_upvalue(at)
             }
         } else {
-            pilot outer = ar_i[ob_start[enclosing] + idx]
+            pilot outer = ar_i(ob_start(enclosing) + idx)
             if copy_mode {
-                if ob_c[outer] == 1 {
-                    pilot q = ob_b[outer]
-                    u = closed_upvalue(vs_t[q], vs_i[q], vs_f[q])
+                if ob_c(outer) == 1 {
+                    pilot q = ob_b(outer)
+                    u = closed_upvalue(vs_t(q), vs_i(q), vs_f(q))
                 } else {
-                    pilot q = ob_start[outer]
-                    u = closed_upvalue(ar_t[q], ar_i[q], ar_f[q])
+                    pilot q = ob_start(outer)
+                    u = closed_upvalue(ar_t(q), ar_i(q), ar_f(q))
                 }
             } else {
                 u = outer
@@ -5431,6 +6159,458 @@ task make_closure() -> void {
         slot_set(s + k, T_UPV, u, 0.0)
     }
     push_v(T_FUNC, f, 0.0)
+}
+
+-- ════════════════════════════════════════════════════════════════════════
+-- Fusing: the compiler emits plain stack code; this pass rewrites a freshly
+-- compiled unit into packed instructions that name their operands, so the
+-- VM reads a + b out of the value file instead of pushing and popping it.
+--
+-- A packed instruction is one int:
+--   bits 0-7    the opcode (100 and up; plain opcodes stay below 100)
+--   bits 8-25   operand a
+--   bits 26-43  operand b
+--   bits 44-61  the destination c (or a third operand)
+-- An operand is 0 for the stack top (popped, or pushed as a destination),
+-- 1 .. CONST0-1 for a global, CONST0 .. STACK0-1 for a constant,
+-- IMM0 .. LOCAL0-1 for a small int (IMM_ZERO is 0) and LOCAL0 + slot for a
+-- local. Jumps, calls and returns of the 130s carry one operand from bit 8.
+--
+-- Every packed instruction knows only the common cases (ints, nums, lists,
+-- plain fields). For the rest it pushes its operands and runs the plain
+-- instruction; what follows it (a move to c, or the jump) then takes the
+-- result off the stack, also when an operator doctrine ran in between. The
+-- fast path skips that follower.
+-- ════════════════════════════════════════════════════════════════════════
+fixed pilot F_FIRST = 100
+fixed pilot F_ADD = 100
+fixed pilot F_SUB = 101
+fixed pilot F_MUL = 102
+fixed pilot F_DIV = 103
+fixed pilot F_MOD = 104
+-- EQ NE LT LE GT GE, in the order of the plain opcodes: a bool to c
+fixed pilot F_CMP = 105
+-- the same six, then a F_JUMP_IF_FALSE or F_JUMP_IF_TRUE follows
+fixed pilot F_CMP_JUMP = 111
+fixed pilot F_INDEX = 117
+fixed pilot F_SET_INDEX = 118
+fixed pilot F_GET_FIELD = 119
+fixed pilot F_SET_FIELD = 120
+fixed pilot F_PUSH = 121
+fixed pilot F_PUSH2 = 122
+fixed pilot F_MOVE = 123
+fixed pilot F_RETURN = 124
+fixed pilot F_LOOP_LT = 125
+fixed pilot F_LOOP_LE = 126
+fixed pilot F_NEXT_LT = 127
+fixed pilot F_NEXT_LE = 128
+fixed pilot F_JUMP = 130
+fixed pilot F_JUMP_IF_FALSE = 131
+fixed pilot F_JUMP_IF_TRUE = 132
+fixed pilot F_CALL = 133
+-- argc from bit 8, the name from bit 26; two ints of cache follow
+fixed pilot F_INVOKE = 134
+-- F_POPN n: drops n values; F_NEW: see fuse_new
+fixed pilot F_POPN = 135
+fixed pilot F_NEW = 136
+-- a is the iterable, b the hidden position; a F_JUMP_IF_FALSE follows
+fixed pilot F_ITER = 129
+
+fixed pilot IMM0 = 32768
+fixed pilot IMM_ZERO = 49152
+fixed pilot LOCAL0 = 65536
+-- one past the largest operand (18 bits)
+fixed pilot OPERAND_END = 262144
+
+-- where a local was declared: its value is on the stack from here on
+pilot mut fz_marks: List<int> = []
+
+-- the unit being fused: the plain code and what is known about it
+pilot mut fz_code: List<int> = []
+pilot mut fz_line: List<int> = []
+-- 1 where control can arrive from elsewhere (or a mark sits)
+pilot mut fz_lead: List<int> = []
+pilot mut fz_map: List<int> = []
+pilot mut fz_file = 0
+pilot mut fz_from = 0
+-- operands read but not pushed yet, and the plain instruction of each
+pilot mut fz_pend: List<int> = []
+pilot mut fz_pat: List<int> = []
+-- jump operands to fill in once every instruction has its new address
+pilot mut fz_fix: List<int> = []
+pilot mut fz_to: List<int> = []
+
+-- how many ints the plain instruction at `at` takes
+task fz_size(at: int) -> int {
+    pilot op = fz_code[at]
+    if op == OP_CONST or op == OP_GET_LOCAL or op == OP_SET_LOCAL or op == OP_GET_GLOBAL or op == OP_SET_GLOBAL { give back 2 }
+    if op == OP_GET_UP or op == OP_SET_UP or op == OP_CLOSE_FROM or op == OP_POPN or op == OP_POPN_KEEP { give back 2 }
+    if op == OP_JUMP or op == OP_JUMP_IF_FALSE or op == OP_JIF_KEEP or op == OP_JIT_KEEP or op == OP_CALL { give back 2 }
+    if op == OP_LIST or op == OP_MAP or op == OP_TUPLE or op == OP_GET_FIELD or op == OP_SET_FIELD { give back 2 }
+    if op == OP_TRY_SKIP or op == OP_OR_ELSE or op == OP_RANGE or op == OP_UNPACK or op == OP_MATCH_RANGE { give back 2 }
+    if op == OP_IS_TAG or op == OP_IS_TYPE or op == OP_GET_ELEM or op == OP_CHECK_TYPE or op == OP_INTERP { give back 2 }
+    if op == OP_WARN or op == OP_USE { give back 2 }
+    if op == OP_INVOKE or op == OP_IS_SEQ or op == OP_GET_STATIC or op == OP_GET_NS or op == OP_TRAIN_STEP { give back 3 }
+    if op == OP_ITER_NEXT or op == OP_INC_LOCAL { give back 4 }
+    if op == OP_LT_LOCAL_JUMP { give back 5 }
+    if op == OP_NEW_INST { give back 3 + fz_code[at + 2] }
+    if op == OP_CLOSURE { give back 4 + fz_code[at + 2] * 2 }
+    give back 1
+}
+
+-- which operand of the plain instruction is a jump target (0 = none)
+task fz_target_operand(op: int) -> int {
+    if op == OP_JUMP or op == OP_JUMP_IF_FALSE or op == OP_JIF_KEEP or op == OP_JIT_KEEP or op == OP_TRY_SKIP or op == OP_OR_ELSE { give back 1 }
+    if op == OP_ITER_NEXT or op == OP_INC_LOCAL { give back 3 }
+    if op == OP_LT_LOCAL_JUMP { give back 4 }
+    give back 0
+}
+
+task fz_out(v: int, at: int) -> void {
+    cd.push(v)
+    cd_line.push(fz_line[at])
+    cd_file.push(fz_file)
+}
+
+task fz_abc(op: int, a: int, b: int, c: int, at: int) -> void {
+    fz_out(op | (a << 8) | (b << 26) | (c << 44), at)
+}
+
+-- a jump to the plain offset `to`, filled in at the end
+task fz_jump(op: int, to: int, at: int) -> void {
+    fz_fix.push(cd.length())
+    fz_to.push(to)
+    fz_out(op, at)
+}
+
+-- pushes the pending operands but the newest `keep`
+task fz_flush(keep: int) -> void {
+    pilot n = fz_pend.length() - keep
+    if n <= 0 { give back }
+    pilot mut k = 0
+    repeat while k < n {
+        if k + 1 < n {
+            fz_abc(F_PUSH2, fz_pend[k], fz_pend[k + 1], 0, fz_pat[k + 1])
+            k += 2
+        } else {
+            fz_abc(F_PUSH, fz_pend[k], 0, 0, fz_pat[k])
+            k += 1
+        }
+    }
+    -- the kept ones move to the front
+    pilot mut kept: List<int> = []
+    pilot mut kept_at: List<int> = []
+    for each q in n..fz_pend.length() {
+        kept.push(fz_pend[q])
+        kept_at.push(fz_pat[q])
+    }
+    fz_pend = kept
+    fz_pat = kept_at
+}
+
+task fz_hold(x: int, at: int) -> void {
+    fz_pend.push(x)
+    fz_pat.push(at)
+}
+
+-- takes the newest operand: a pending one, or 0 for the stack top
+task fz_take() -> int {
+    if fz_pend.length() == 0 { give back 0 }
+    fz_pat.pop()
+    give back fz_pend.pop()
+}
+
+-- a plain jump target, following jumps to jumps
+task fz_final(to: int) -> int {
+    pilot mut t = to
+    pilot mut hops = 0
+    repeat while t < fz_code.length() and fz_code[t] == OP_JUMP and hops < 8 {
+        t = fz_code[t + 1] - fz_from
+        hops += 1
+    }
+    give back t
+}
+
+-- the operand the SET at `at` stores to, 0 when it isn't one that fits
+task fz_slot(at: int) -> int {
+    if fz_code[at] == OP_SET_LOCAL and fz_code[at + 1] < OPERAND_END - LOCAL0 { give back LOCAL0 + fz_code[at + 1] }
+    if fz_code[at] == OP_SET_GLOBAL { give back fz_code[at + 1] + 1 }
+    give back 0
+}
+
+-- The operand a SET right after `next` stores to, when the instruction before
+-- it can write there itself: 0 when there is none.
+task fz_dest(next: int) -> int {
+    if next >= fz_code.length() or fz_lead[next] == 1 { give back 0 }
+    give back fz_slot(next)
+}
+
+-- Emits op a b -> c, taking a SET that follows as the destination. Returns
+-- the plain offset to go on from.
+task fz_with_dest(op: int, a: int, b: int, at: int, next: int) -> int {
+    pilot c = fz_dest(next)
+    fz_abc(op, a, b, c, at)
+    if c == 0 { give back next }
+    fz_abc(F_MOVE, 0, 0, c, next)
+    give back next + 2
+}
+
+-- Fuses the plain code from `from` to the end of cd. Tasks compiled in it are
+-- the protos from first_proto on.
+task fuse_unit(from: int, first_proto: int) -> void {
+    pilot n = cd.length() - from
+    fz_from = from
+    fz_file = cd_file[from]
+    fz_code = List::filled(0, n)
+    fz_line = List::filled(0, n)
+    fz_lead = List::filled(0, n + 1)
+    fz_map = List::filled(0, n + 1)
+    fz_pend.clear()
+    fz_pat.clear()
+    fz_fix.clear()
+    fz_to.clear()
+    pilot mut k = n - 1
+    repeat while k >= 0 {
+        fz_code[k] = cd.pop()
+        fz_line[k] = cd_line.pop()
+        cd_file.pop()
+        k -= 1
+    }
+    -- leaders: jump targets, task entries and declarations
+    pilot mut at = 0
+    repeat while at < n {
+        pilot op = fz_code[at]
+        pilot t = fz_target_operand(op)
+        if t > 0 { fz_lead[fz_code[at + t] - from] = 1 }
+        -- the body of a counted loop: F_NEXT jumps straight back to it
+        if op == OP_LT_LOCAL_JUMP { fz_lead[at + 5] = 1 }
+        at += fz_size(at)
+    }
+    for each p in first_proto..pr_entry.length() {
+        if pr_entry[p] >= from { fz_lead[pr_entry[p] - from] = 1 }
+    }
+    for each m in 0..fz_marks.length() { fz_lead[fz_marks[m] - from] = 1 }
+
+    at = 0
+    repeat while at < n {
+        if fz_lead[at] == 1 { fz_flush(0) }
+        fz_map[at] = cd.length()
+        at = fuse_one(at)
+    }
+    fz_flush(0)
+    fz_map[n] = cd.length()
+
+    for each f in 0..fz_fix.length() {
+        pilot q = fz_fix[f]
+        pilot to = fz_map[fz_to[f]]
+        if cd[q] >= F_FIRST { cd[q] = cd[q] | (to << 8) } else { cd[q] = to }
+    }
+    for each p in first_proto..pr_entry.length() {
+        if pr_entry[p] >= from { pr_entry[p] = fz_map[pr_entry[p] - from] }
+    }
+    code_sync()
+    -- no frame can push more than the unit has code for
+    if n > stack_need { stack_need = n }
+    stack_room(stack_need)
+    fz_code.clear()
+    fz_line.clear()
+    fz_marks.clear()
+}
+
+-- A shape literal whose fields all check out: F_NEW with the field count from
+-- bit 8, the type from bit 26, bit 44 set for a variant case and bit 45 when
+-- the literal's order isn't the shape's; then each value's field follows.
+-- Returns false when something is off: the plain instruction says what.
+task fuse_new(at: int) -> bool {
+    pilot ty = fz_code[at + 1]
+    pilot n = fz_code[at + 2]
+    if n != ty_fcount[ty] or ty >= OPERAND_END or n >= OPERAND_END { give back false }
+    pilot mut order: List<int> = []
+    pilot mut sorted = 1
+    for each k in 0..n {
+        pilot fi = type_field_index(ty, fz_code[at + 3 + k])
+        if fi < 0 or order.contains(fi) { give back false }
+        if fi != k { sorted = 0 }
+        order.push(fi)
+    }
+    pilot mut w = F_NEW | (n << 8) | (ty << 26)
+    if ty_kind[ty] == TY_CASE { w = w | (1 << 44) }
+    if sorted == 0 { w = w | (1 << 45) }
+    fz_out(w, at)
+    if sorted == 0 {
+        for each k in 0..n { fz_out(order[k], at) }
+    }
+    give back true
+}
+
+-- Fuses the plain instruction at `at` (and maybe the next); returns the plain
+-- offset to go on from.
+task fuse_one(at: int) -> int {
+    pilot op = fz_code[at]
+    pilot next = at + fz_size(at)
+
+    if op == OP_GET_LOCAL and fz_code[at + 1] < OPERAND_END - LOCAL0 {
+        fz_hold(LOCAL0 + fz_code[at + 1], at)
+        give back next
+    }
+    if op == OP_GET_GLOBAL {
+        fz_hold(fz_code[at + 1] + 1, at)
+        give back next
+    }
+    if op == OP_CONST {
+        pilot c = fz_code[at + 1]
+        if k_t[c] == T_INT and k_i[c] >= IMM0 - IMM_ZERO and k_i[c] < LOCAL0 - IMM_ZERO {
+            fz_hold(IMM_ZERO + k_i[c], at)
+            give back next
+        }
+        if c < STACK0 - CONST0 {
+            fz_hold(CONST0 + c, at)
+            give back next
+        }
+    }
+
+    if op == OP_SET_LOCAL or op == OP_SET_GLOBAL {
+        pilot c = fz_slot(at)
+        if c > 0 {
+            pilot a = fz_take()
+            fz_flush(0)
+            fz_abc(F_MOVE, a, 0, c, at)
+            give back next
+        }
+    }
+
+    if op >= OP_ADD and op <= OP_MOD {
+        pilot b = fz_take()
+        pilot a = fz_take()
+        fz_flush(0)
+        give back fz_with_dest(F_ADD + op - OP_ADD, a, b, at, next)
+    }
+    if op == OP_INDEX {
+        pilot b = fz_take()
+        pilot a = fz_take()
+        fz_flush(0)
+        give back fz_with_dest(F_INDEX, a, b, at, next)
+    }
+    if op == OP_GET_FIELD and fz_code[at + 1] < OPERAND_END {
+        pilot a = fz_take()
+        fz_flush(0)
+        pilot c = fz_dest(next)
+        fz_abc(F_GET_FIELD, a, fz_code[at + 1], c, at)
+        -- the inline cache: the type and field index seen last
+        fz_out(0, at)
+        if c == 0 { give back next }
+        fz_abc(F_MOVE, 0, 0, c, next)
+        give back next + 2
+    }
+    if op == OP_SET_FIELD and fz_code[at + 1] < OPERAND_END {
+        pilot v = fz_take()
+        pilot o = fz_take()
+        fz_flush(0)
+        fz_abc(F_SET_FIELD, o, v, fz_code[at + 1], at)
+        fz_out(0, at)
+        give back next
+    }
+    if op == OP_SET_INDEX {
+        pilot v = fz_take()
+        pilot i = fz_take()
+        pilot o = fz_take()
+        fz_flush(0)
+        fz_abc(F_SET_INDEX, o, i, v, at)
+        give back next
+    }
+
+    if op >= OP_EQ and op <= OP_GE {
+        pilot b = fz_take()
+        pilot a = fz_take()
+        fz_flush(0)
+        if next < fz_code.length() and fz_lead[next] == 0 {
+            pilot follow = fz_code[next]
+            if follow == OP_JUMP_IF_FALSE {
+                fz_abc(F_CMP_JUMP + op - OP_EQ, a, b, 0, at)
+                fz_jump(F_JUMP_IF_FALSE, fz_final(fz_code[next + 1] - fz_from), next)
+                give back next + 2
+            }
+            -- and / or whose whole value is only a condition
+            if follow == OP_JIF_KEEP or follow == OP_JIT_KEEP {
+                pilot to = fz_code[next + 1] - fz_from
+                if to < fz_code.length() and fz_code[to] == OP_JUMP_IF_FALSE {
+                    fz_abc(F_CMP_JUMP + op - OP_EQ, a, b, 0, at)
+                    if follow == OP_JIF_KEEP {
+                        fz_jump(F_JUMP_IF_FALSE, fz_final(fz_code[to + 1] - fz_from), next)
+                    } else {
+                        fz_lead[to + 2] = 1
+                        fz_jump(F_JUMP_IF_TRUE, to + 2, next)
+                    }
+                    give back next + 2
+                }
+            }
+        }
+        give back fz_with_dest(F_CMP + op - OP_EQ, a, b, at, next)
+    }
+
+    if op == OP_RETURN {
+        pilot a = fz_take()
+        fz_flush(0)
+        fz_abc(F_RETURN, a, 0, 0, at)
+        give back next
+    }
+
+    -- everything else works on the stack
+    fz_flush(0)
+    if op == OP_JUMP {
+        fz_jump(F_JUMP, fz_final(fz_code[at + 1] - fz_from), at)
+        give back next
+    }
+    if op == OP_JUMP_IF_FALSE {
+        fz_jump(F_JUMP_IF_FALSE, fz_final(fz_code[at + 1] - fz_from), at)
+        give back next
+    }
+    if op == OP_CALL {
+        fz_out(F_CALL | (fz_code[at + 1] << 8), at)
+        give back next
+    }
+    if op == OP_INVOKE and fz_code[at + 1] < OPERAND_END and fz_code[at + 2] < OPERAND_END {
+        fz_abc(F_INVOKE, fz_code[at + 2], fz_code[at + 1], 0, at)
+        fz_out(0, at)
+        fz_out(0, at)
+        give back next
+    }
+    if op == OP_POP or op == OP_POPN {
+        pilot mut n = 1
+        if op == OP_POPN { n = fz_code[at + 1] }
+        fz_out(F_POPN | (n << 8), at)
+        give back next
+    }
+    if op == OP_NEW_INST and fuse_new(at) { give back next }
+    if op == OP_ITER_NEXT and fz_code[at + 1] < OPERAND_END - LOCAL0 and fz_code[at + 2] < OPERAND_END - LOCAL0 {
+        fz_abc(F_ITER, LOCAL0 + fz_code[at + 1], LOCAL0 + fz_code[at + 2], 0, at)
+        fz_jump(F_JUMP_IF_FALSE, fz_final(fz_code[at + 3] - fz_from), at)
+        give back next
+    }
+    if op == OP_LT_LOCAL_JUMP and fz_code[at + 1] < OPERAND_END - LOCAL0 and fz_code[at + 2] < OPERAND_END - LOCAL0 {
+        fz_abc(F_LOOP_LT + fz_code[at + 3], LOCAL0 + fz_code[at + 1], LOCAL0 + fz_code[at + 2], 0, at)
+        fz_jump(F_JUMP_IF_FALSE, fz_final(fz_code[at + 4] - fz_from), at)
+        give back next
+    }
+    if op == OP_INC_LOCAL and fz_code[at + 2] < 0 and next < fz_code.length() and fz_lead[next] == 0 and fz_code[next] == OP_JUMP {
+        -- i += 1 and back to the test: one instruction when i fits an operand
+        pilot top = fz_code[next + 1] - fz_from
+        if fz_code[top] == OP_LT_LOCAL_JUMP and fz_code[top + 1] == fz_code[at + 1] and fz_code[top + 4] == fz_code[at + 3] and fz_code[top + 1] < OPERAND_END - LOCAL0 and fz_code[top + 2] < OPERAND_END - LOCAL0 {
+            fz_abc(F_NEXT_LT + fz_code[top + 3], LOCAL0 + fz_code[top + 1], LOCAL0 + fz_code[top + 2], 0, at)
+            fz_jump(F_JUMP, top + 5, at)
+            fz_jump(F_JUMP, fz_final(fz_code[at + 3] - fz_from), at)
+            give back next + 2
+        }
+    }
+    pilot t = fz_target_operand(op)
+    for each q in at..next {
+        if t > 0 and q == at + t {
+            fz_jump(0, fz_code[q] - fz_from, at)
+        } else {
+            fz_out(fz_code[q], at)
+        }
+    }
+    give back next
 }
 
 -- ════════════════════════════════════════════════════════════════════════
@@ -5596,6 +6776,8 @@ task compile_unit(file: word, source: word, is_main: bool) -> int {
     c_main_proto = 0 - 1
     c_miracles = 0
     prescan_types()
+    fz_marks.clear()
+    pilot unit = here()
     pilot skip = emit_jump(OP_JUMP)
     pilot proto = proto_new(name_id("<script>"))
     pilot entry = here()
@@ -5654,7 +6836,8 @@ task compile_unit(file: word, source: word, is_main: bool) -> int {
     patch(skip)
     check_impls()
     if not c_ok() { give back 0 - 1 }
-    give back entry
+    fuse_unit(unit, proto)
+    give back pr_entry[proto]
 }
 
 -- ── modules ──────────────────────────────────────────────────────────────
@@ -5706,9 +6889,12 @@ task start_module(mi: int, source: word) -> void {
     c_prefix = mod_path[mi] + "::"
     copy_tokens_for_names(source)
     pilot entry = compile_unit(mod_path[mi] + ".fks", source, false)
-    for each q in 0..c_modnames.length() {
-        pilot nm = c_modnames[q]
-        mt_set(OWN_NS + ns, nm, 0 - 1, top_slot(nm))
+    -- a module that failed to compile publishes nothing
+    if entry >= 0 {
+        for each q in 0..c_modnames.length() {
+            pilot nm = c_modnames[q]
+            mt_set(OWN_NS + ns, nm, 0 - 1, top_slot(nm))
+        }
     }
     c_prefix = saved_prefix
     c_modnames.clear()
@@ -5751,32 +6937,32 @@ task gc_mark_value(t: int, i: int) -> void {
         give back
     }
     if is_object_tag(t) {
-        if ob_mark[i] == 0 {
-            ob_mark[i] = 1
+        if ob_mark(i) == 0 {
+            ob_mark_set(i, 1)
             gc_work.push(i)
         }
     }
 }
 
 task gc_scan(id: int) -> void {
-    pilot k = ob_kind[id]
-    pilot s = ob_start[id]
+    pilot k = ob_kind(id)
+    pilot s = ob_start(id)
     if k == T_MAP {
-        for each e in 0..ob_len[id] {
+        for each e in 0..ob_len(id) {
             pilot q = s + e * 2
-            if ar_t[q] != T_TOMB {
-                gc_mark_value(ar_t[q], ar_i[q])
-                gc_mark_value(ar_t[q + 1], ar_i[q + 1])
+            if ar_t(q) != T_TOMB {
+                gc_mark_value(ar_t(q), ar_i(q))
+                gc_mark_value(ar_t(q + 1), ar_i(q + 1))
             }
         }
         give back
     }
     if k == T_UPV {
-        if ob_c[id] == 0 { gc_mark_value(ar_t[s], ar_i[s]) }
+        if ob_c(id) == 0 { gc_mark_value(ar_t(s), ar_i(s)) }
         give back
     }
     if k == T_RANGE { give back }
-    for each q in 0..ob_len[id] { gc_mark_value(ar_t[s + q], ar_i[s + q]) }
+    for each q in 0..ob_len(id) { gc_mark_value(ar_t(s + q), ar_i(s + q)) }
 }
 
 task gc_collect() -> void {
@@ -5784,9 +6970,9 @@ task gc_collect() -> void {
     gc_runs += 1
     gc_work.clear()
     -- roots
-    for each q in 0..sp { gc_mark_value(vs_t[q], vs_i[q]) }
-    for each g in 0..gl_t.length() {
-        if gl_def[g] == 1 { gc_mark_value(gl_t[g], gl_i[g]) }
+    for each q in STACK0..sp { gc_mark_value(vs_t(q), vs_i(q)) }
+    for each g in 0..gl_name.length() {
+        if vs_t(g + 1) != T_UNDEF { gc_mark_value(vs_t(g + 1), vs_i(g + 1)) }
     }
     for each q in 0..open_upv.length() { gc_mark_value(T_UPV, open_upv[q]) }
     for each e in 0..mt_t.length() { gc_mark_value(mt_t[e], mt_i[e]) }
@@ -5795,20 +6981,21 @@ task gc_collect() -> void {
     }
     for each q in 0..k_t.length() { gc_mark_value(k_t[q], k_i[q]) }
     for each f in 0..fp + 1 {
-        if fr_clo[f] >= 0 { gc_mark_value(T_FUNC, fr_clo[f]) }
+        if fr_clo(f) >= 0 { gc_mark_value(T_FUNC, fr_clo(f)) }
     }
     gc_mark_value(rt, ri)
     repeat while gc_work.length() > 0 { gc_scan(gc_work.pop()) }
     -- sweep objects
-    ob_free.clear()
+    ob_free = 0 - 1
     ob_live = 0
-    for each id in 0..ob_kind.length() {
-        if ob_mark[id] == 1 {
-            ob_mark[id] = 0
+    for each id in 0..ob_count {
+        if ob_mark(id) == 1 {
+            ob_mark_set(id, 0)
             ob_live += 1
         } else {
-            ob_kind[id] = 0 - 1
-            ob_free.push(id)
+            ob_kind_set(id, 0 - 1)
+            ob_a_set(id, ob_free)
+            ob_free = id
         }
     }
     -- sweep words
@@ -5826,7 +7013,7 @@ task gc_collect() -> void {
     }
     gc_compact()
     gc_alloc = 0
-    pilot live_cells = ar_t.length()
+    pilot live_cells = ar_len
     gc_threshold = 262144
     if live_cells * 2 > gc_threshold { gc_threshold = live_cells * 2 }
     if budget_cells > 0 and live_cells > budget_cells {
@@ -5835,34 +7022,38 @@ task gc_collect() -> void {
 }
 
 task gc_compact() -> void {
-    pilot mut nt: List<int> = []
-    pilot mut ni: List<int> = []
-    pilot mut nf: List<num> = []
-    for each id in 0..ob_kind.length() {
-        if ob_kind[id] >= 0 {
-            pilot s = ob_start[id]
-            pilot cap = ob_cap[id]
-            ob_start[id] = nt.length()
-            for each q in 0..cap {
-                nt.push(ar_t[s + q])
-                ni.push(ar_i[s + q])
-                nf.push(ar_f[s + q])
-            }
-            if ob_kind[id] == T_MAP {
-                pilot xs = ob_a[id]
-                pilot xc = ob_b[id]
-                ob_a[id] = nt.length()
-                for each q in 0..xc {
-                    nt.push(0)
-                    ni.push(ar_i[xs + q])
-                    nf.push(0.0)
-                }
+    pilot mut need = 0
+    for each id in 0..ob_count {
+        if ob_kind(id) >= 0 {
+            need += ob_cap(id)
+            if ob_kind(id) == T_MAP { need += ob_b(id) }
+        }
+    }
+    -- a fresh zeroed block, with room to grow before the next collection
+    pilot mut room = need * 2
+    if room < 4096 { room = 4096 }
+    pilot fresh = block_grow(0, 0, room << 4)
+    pilot mut top = 0
+    for each id in 0..ob_count {
+        if ob_kind(id) >= 0 {
+            pilot cap = ob_cap(id)
+            if cap > 0 { memcpy(fresh + (top << 4), ar_m + (ob_start(id) << 4), cap << 4) }
+            ob_start_set(id, top)
+            top += cap
+            if ob_kind(id) == T_MAP {
+                -- the hash index
+                pilot n = ob_b(id)
+                if n > 0 { memcpy(fresh + (top << 4), ar_m + (ob_a(id) << 4), n << 4) }
+                ob_a_set(id, top)
+                top += n
             }
         }
     }
-    ar_t = nt
-    ar_i = ni
-    ar_f = nf
+    if ar_m != 0 { ffi::free(ar_m) }
+    ar_m = fresh
+    ar_p = fresh + 8
+    ar_len = top
+    ar_room = room
 }
 
 -- ════════════════════════════════════════════════════════════════════════
@@ -5874,11 +7065,11 @@ task gc_compact() -> void {
 pilot mut na0 = 0
 pilot mut nargc = 0
 
-task at_t(k: int) -> int { give back vs_t[na0 + k] }
-task at_i(k: int) -> int { give back vs_i[na0 + k] }
-task at_f(k: int) -> num { give back vs_f[na0 + k] }
-task at_word(k: int) -> word { give back st_text[vs_i[na0 + k]] }
-task at_num(k: int) -> num { give back as_num(vs_t[na0 + k], vs_i[na0 + k], vs_f[na0 + k]) }
+task at_t(k: int) -> int { give back vs_t(na0 + k) }
+task at_i(k: int) -> int { give back vs_i(na0 + k) }
+task at_f(k: int) -> num { give back vs_f(na0 + k) }
+task at_word(k: int) -> word { give back st_text[vs_i(na0 + k)] }
+task at_num(k: int) -> num { give back as_num(vs_t(na0 + k), vs_i(na0 + k), vs_f(na0 + k)) }
 
 task arg_curse(fname: word, k: int, want: word) -> void {
     pilot tn = type_name(at_t(k), at_i(k))
@@ -5909,6 +7100,9 @@ task def_global(name: word, code: int, arity: int) -> void {
     global_set(g, T_NATIVE, n, 0.0)
     gc_fixed_names.push(name_id(name))
 }
+
+-- the native code of List.push, which method calls run directly
+fixed pilot NAT_LIST_PUSH = 402
 
 task def_method(tag: int, name: word, code: int, arity: int) -> void {
     -- arity counts the receiver
@@ -6155,8 +7349,8 @@ task nat_core(code: int) -> void {
             pilot t = at_t(0)
             pilot i = at_i(0)
             if t == T_WORD { ret_int(utf8_len(st_text[i])) }
-            else if t == T_LIST or t == T_TUPLE { ret_int(ob_len[i]) }
-            else if t == T_MAP { ret_int(ob_c[i]) }
+            else if t == T_LIST or t == T_TUPLE { ret_int(ob_len(i)) }
+            else if t == T_MAP { ret_int(ob_c(i)) }
             else {
                 pilot tn = type_name(t, i)
                 curse("a {tn} has no length")
@@ -6176,16 +7370,16 @@ task nat_core(code: int) -> void {
 -- Stable merge sort of list id; keys = a parallel list of sort keys, or -1
 -- to sort by the values themselves.
 task sort_list(id: int, keys: int) -> void {
-    pilot n = ob_len[id]
-    if keys >= 0 and ob_len[keys] != n {
+    pilot n = ob_len(id)
+    if keys >= 0 and ob_len(keys) != n {
         curse("sort_by: keys and values differ in length")
         give back
     }
     pilot mut order: List<int> = []
     for each k in 0..n { order.push(k) }
     pilot mut tmp = List::filled(0, n)
-    pilot mut ks = ob_start[id]
-    if keys >= 0 { ks = ob_start[keys] }
+    pilot mut ks = ob_start(id)
+    if keys >= 0 { ks = ob_start(keys) }
     pilot mut width = 1
     repeat while width < n {
         pilot mut lo = 0
@@ -6200,10 +7394,10 @@ task sort_list(id: int, keys: int) -> void {
             repeat while i < mid and j < hi {
                 pilot a = ks + order[i]
                 pilot b = ks + order[j]
-                pilot c = values_compare(ar_t[a], ar_i[a], ar_f[a], ar_t[b], ar_i[b], ar_f[b])
+                pilot c = values_compare(ar_t(a), ar_i(a), ar_f(a), ar_t(b), ar_i(b), ar_f(b))
                 if cmp_bad {
-                    pilot an = type_name(ar_t[a], ar_i[a])
-                    pilot bn = type_name(ar_t[b], ar_i[b])
+                    pilot an = type_name(ar_t(a), ar_i(a))
+                    pilot bn = type_name(ar_t(b), ar_i(b))
                     curse("sort can't order {an} and {bn}")
                     give back
                 }
@@ -6232,15 +7426,15 @@ task sort_list(id: int, keys: int) -> void {
         width = width * 2
     }
     -- apply the order
-    pilot s = ob_start[id]
+    pilot s = ob_start(id)
     pilot mut ct: List<int> = []
     pilot mut ci: List<int> = []
     pilot mut cf: List<num> = []
     for each k in 0..n {
         pilot q = s + order[k]
-        ct.push(ar_t[q])
-        ci.push(ar_i[q])
-        cf.push(ar_f[q])
+        ct.push(ar_t(q))
+        ci.push(ar_i(q))
+        cf.push(ar_f(q))
     }
     for each k in 0..n { slot_set(s + k, ct[k], ci[k], cf[k]) }
 }
@@ -6308,7 +7502,7 @@ task nat_number(code: int) -> void {
                 push_v(T_INT, at_i(1), 0.0)
                 binary(OP_POW)
                 sp -= 1
-                ret_v(vs_t[sp], vs_i[sp], vs_f[sp])
+                ret_v(vs_t(sp), vs_i(sp), vs_f(sp))
             } else if at_t(1) == T_NUM {
                 ret_num(math::pow(i.to_num(), at_f(1)))
             } else {
@@ -6699,9 +7893,9 @@ task nat_word(code: int) -> void {
 }
 
 task list_index_of(id: int, t: int, i: int, f: num) -> int {
-    pilot s = ob_start[id]
-    for each k in 0..ob_len[id] {
-        if values_equal(ar_t[s + k], ar_i[s + k], ar_f[s + k], t, i, f, 0) { give back k }
+    pilot s = ob_start(id)
+    for each k in 0..ob_len(id) {
+        if values_equal(ar_t(s + k), ar_i(s + k), ar_f(s + k), t, i, f, 0) { give back k }
     }
     give back 0 - 1
 }
@@ -6709,20 +7903,20 @@ task list_index_of(id: int, t: int, i: int, f: num) -> int {
 task list_copy_range(id: int, a: int, b: int) -> int {
     pilot n = b - a
     pilot r = ob_new(T_LIST, n)
-    pilot s = ob_start[id]
-    pilot rs = ob_start[r]
+    pilot s = ob_start(id)
+    pilot rs = ob_start(r)
     for each k in 0..n {
         pilot q = s + a + k
-        slot_set(rs + k, ar_t[q], ar_i[q], ar_f[q])
+        slot_set(rs + k, ar_t(q), ar_i(q), ar_f(q))
     }
-    ob_len[r] = n
+    ob_len_set(r, n)
     give back r
 }
 
 task nat_list(code: int) -> void {
     pilot id = at_i(0)
-    pilot n = ob_len[id]
-    pilot s = ob_start[id]
+    pilot n = ob_len(id)
+    pilot s = ob_start(id)
     when code {
         400 -> { ret_int(n) }
         401 -> { ret_bool(n == 0) }
@@ -6733,8 +7927,8 @@ task nat_list(code: int) -> void {
                 give back
             }
             pilot q = s + n - 1
-            ret_some(ar_t[q], ar_i[q], ar_f[q])
-            ob_len[id] = n - 1
+            ret_some(ar_t(q), ar_i(q), ar_f(q))
+            ob_len_set(id, n - 1)
         }
         404 -> {
             if not need_t("insert", 1, T_INT, "an int") { give back }
@@ -6744,14 +7938,14 @@ task nat_list(code: int) -> void {
                 give back
             }
             ob_reserve(id, n + 1)
-            pilot s2 = ob_start[id]
+            pilot s2 = ob_start(id)
             pilot mut q = n
             repeat while q > k {
-                slot_set(s2 + q, ar_t[s2 + q - 1], ar_i[s2 + q - 1], ar_f[s2 + q - 1])
+                slot_set(s2 + q, ar_t(s2 + q - 1), ar_i(s2 + q - 1), ar_f(s2 + q - 1))
                 q -= 1
             }
             slot_set(s2 + k, at_t(2), at_i(2), at_f(2))
-            ob_len[id] = n + 1
+            ob_len_set(id, n + 1)
         }
         405 -> {
             if not need_t("remove_at", 1, T_INT, "an int") { give back }
@@ -6760,20 +7954,20 @@ task nat_list(code: int) -> void {
                 index_curse(k, n, "list")
                 give back
             }
-            ret_v(ar_t[s + k], ar_i[s + k], ar_f[s + k])
-            for each q in k..n - 1 { slot_set(s + q, ar_t[s + q + 1], ar_i[s + q + 1], ar_f[s + q + 1]) }
-            ob_len[id] = n - 1
+            ret_v(ar_t(s + k), ar_i(s + k), ar_f(s + k))
+            for each q in k..n - 1 { slot_set(s + q, ar_t(s + q + 1), ar_i(s + q + 1), ar_f(s + q + 1)) }
+            ob_len_set(id, n - 1)
         }
         406 -> {
             if not need_t("get", 1, T_INT, "an int") { give back }
             pilot k = at_i(1)
-            if k < 0 or k >= n { ret_nobody() } else { ret_some(ar_t[s + k], ar_i[s + k], ar_f[s + k]) }
+            if k < 0 or k >= n { ret_nobody() } else { ret_some(ar_t(s + k), ar_i(s + k), ar_f(s + k)) }
         }
         407 -> {
-            if n == 0 { ret_nobody() } else { ret_some(ar_t[s], ar_i[s], ar_f[s]) }
+            if n == 0 { ret_nobody() } else { ret_some(ar_t(s), ar_i(s), ar_f(s)) }
         }
         408 -> {
-            if n == 0 { ret_nobody() } else { ret_some(ar_t[s + n - 1], ar_i[s + n - 1], ar_f[s + n - 1]) }
+            if n == 0 { ret_nobody() } else { ret_some(ar_t(s + n - 1), ar_i(s + n - 1), ar_f(s + n - 1)) }
         }
         409 -> { ret_bool(list_index_of(id, at_t(1), at_i(1), at_f(1)) >= 0) }
         410 -> {
@@ -6785,21 +7979,21 @@ task nat_list(code: int) -> void {
             for each k in 0..n / 2 {
                 pilot a = s + k
                 pilot b = s + n - 1 - k
-                pilot t = ar_t[a]
-                pilot i = ar_i[a]
-                pilot f = ar_f[a]
-                slot_set(a, ar_t[b], ar_i[b], ar_f[b])
+                pilot t = ar_t(a)
+                pilot i = ar_i(a)
+                pilot f = ar_f(a)
+                slot_set(a, ar_t(b), ar_i(b), ar_f(b))
                 slot_set(b, t, i, f)
             }
         }
         413 -> {
             pilot r = ob_new(T_LIST, n)
-            pilot rs = ob_start[r]
+            pilot rs = ob_start(r)
             for each k in 0..n {
                 pilot q = s + n - 1 - k
-                slot_set(rs + k, ar_t[q], ar_i[q], ar_f[q])
+                slot_set(rs + k, ar_t(q), ar_i(q), ar_f(q))
             }
-            ob_len[r] = n
+            ob_len_set(r, n)
             ret_list(r)
         }
         414 -> {
@@ -6808,7 +8002,7 @@ task nat_list(code: int) -> void {
             pilot mut b = ByteBuffer::with_capacity(64)
             for each k in 0..n {
                 if k > 0 { b.write_word(sep) }
-                show_into(b, ar_t[s + k], ar_i[s + k], ar_f[s + k], false, 0)
+                show_into(b, ar_t(s + k), ar_i(s + k), ar_f(s + k), false, 0)
             }
             pilot w = b.to_word()
             b.release()
@@ -6828,9 +8022,9 @@ task nat_list(code: int) -> void {
             if not need_t("concat", 1, T_LIST, "a list") { give back }
             pilot o = at_i(1)
             pilot r = list_copy_range(id, 0, n)
-            for each k in 0..ob_len[o] {
-                pilot q = ob_start[o] + k
-                list_push(r, ar_t[q], ar_i[q], ar_f[q])
+            for each k in 0..ob_len(o) {
+                pilot q = ob_start(o) + k
+                list_push(r, ar_t(q), ar_i(q), ar_f(q))
             }
             ret_list(r)
         }
@@ -6839,13 +8033,13 @@ task nat_list(code: int) -> void {
             pilot r = ob_new(T_LIST, n)
             for each k in 0..n {
                 pilot tu = tuple_new(2)
-                pilot ts = ob_start[tu]
+                pilot ts = ob_start(tu)
                 slot_set(ts, T_INT, k, 0.0)
-                pilot q = ob_start[id] + k
-                slot_set(ts + 1, ar_t[q], ar_i[q], ar_f[q])
-                slot_set(ob_start[r] + k, T_TUPLE, tu, 0.0)
+                pilot q = ob_start(id) + k
+                slot_set(ts + 1, ar_t(q), ar_i(q), ar_f(q))
+                slot_set(ob_start(r) + k, T_TUPLE, tu, 0.0)
             }
-            ob_len[r] = n
+            ob_len_set(r, n)
             ret_list(r)
         }
         419 -> {
@@ -6854,25 +8048,25 @@ task nat_list(code: int) -> void {
             pilot mut sf = 0.0
             for each k in 0..n {
                 pilot q = s + k
-                pilot t = ar_t[q]
+                pilot t = ar_t(q)
                 if t == T_INT {
                     if is_num {
-                        sf = sf + ar_i[q].to_num()
+                        sf = sf + ar_i(q).to_num()
                     } else {
-                        if not add_ok(si, ar_i[q]) {
+                        if not add_ok(si, ar_i(q)) {
                             curse("integer overflow in sum")
                             give back
                         }
-                        si = si + ar_i[q]
+                        si = si + ar_i(q)
                     }
                 } else if t == T_NUM {
                     if not is_num {
                         is_num = true
                         sf = si.to_num()
                     }
-                    sf = sf + ar_f[q]
+                    sf = sf + ar_f(q)
                 } else {
-                    pilot tn = type_name(t, ar_i[q])
+                    pilot tn = type_name(t, ar_i(q))
                     curse("sum needs numbers, found a {tn}")
                     give back
                 }
@@ -6887,14 +8081,14 @@ task nat_list(code: int) -> void {
             pilot mut best = s
             for each k in 1..n {
                 pilot q = s + k
-                pilot c = values_compare(ar_t[q], ar_i[q], ar_f[q], ar_t[best], ar_i[best], ar_f[best])
+                pilot c = values_compare(ar_t(q), ar_i(q), ar_f(q), ar_t(best), ar_i(best), ar_f(best))
                 if cmp_bad {
                     curse("min/max can't order these values")
                     give back
                 }
                 if (code == 420 and c < 0) or (code == 421 and c > 0) { best = q }
             }
-            ret_some(ar_t[best], ar_i[best], ar_f[best])
+            ret_some(ar_t(best), ar_i(best), ar_f(best))
         }
         421 -> {
             if n == 0 {
@@ -6904,16 +8098,16 @@ task nat_list(code: int) -> void {
             pilot mut best = s
             for each k in 1..n {
                 pilot q = s + k
-                pilot c = values_compare(ar_t[q], ar_i[q], ar_f[q], ar_t[best], ar_i[best], ar_f[best])
+                pilot c = values_compare(ar_t(q), ar_i(q), ar_f(q), ar_t(best), ar_i(best), ar_f(best))
                 if cmp_bad {
                     curse("min/max can't order these values")
                     give back
                 }
                 if (code == 420 and c < 0) or (code == 421 and c > 0) { best = q }
             }
-            ret_some(ar_t[best], ar_i[best], ar_f[best])
+            ret_some(ar_t(best), ar_i(best), ar_f(best))
         }
-        422 -> { ob_len[id] = 0 }
+        422 -> { ob_len_set(id, 0) }
         _ -> { curse("internal: bad native {code}") }
     }
 }
@@ -6927,10 +8121,10 @@ task need_key(k: int) -> bool {
 
 task nat_map(code: int) -> void {
     pilot id = at_i(0)
-    pilot s = ob_start[id]
+    pilot s = ob_start(id)
     when code {
-        500 -> { ret_int(ob_c[id]) }
-        501 -> { ret_bool(ob_c[id] == 0) }
+        500 -> { ret_int(ob_c(id)) }
+        501 -> { ret_bool(ob_c(id) == 0) }
         502 -> {
             if not need_key(1) { give back }
             ret_bool(map_find(id, at_t(1), at_i(1)) >= 0)
@@ -6940,7 +8134,7 @@ task nat_map(code: int) -> void {
             pilot e = map_find(id, at_t(1), at_i(1))
             if e < 0 { ret_nobody() } else {
                 pilot q = s + e * 2 + 1
-                ret_some(ar_t[q], ar_i[q], ar_f[q])
+                ret_some(ar_t(q), ar_i(q), ar_f(q))
             }
         }
         504 -> {
@@ -6952,23 +8146,23 @@ task nat_map(code: int) -> void {
             pilot e = map_find(id, at_t(1), at_i(1))
             if e < 0 { ret_nobody() } else {
                 pilot q = s + e * 2 + 1
-                ret_some(ar_t[q], ar_i[q], ar_f[q])
+                ret_some(ar_t(q), ar_i(q), ar_f(q))
                 map_remove(id, at_t(1), at_i(1))
             }
         }
         506 -> {
-            pilot r = list_new(ob_c[id])
-            for each e in 0..ob_len[id] {
-                pilot q = ob_start[id] + e * 2
-                if ar_t[q] != T_TOMB {
-                    if code == 506 { list_push(r, ar_t[q], ar_i[q], ar_f[q]) }
-                    if code == 507 { list_push(r, ar_t[q + 1], ar_i[q + 1], ar_f[q + 1]) }
+            pilot r = list_new(ob_c(id))
+            for each e in 0..ob_len(id) {
+                pilot q = ob_start(id) + e * 2
+                if ar_t(q) != T_TOMB {
+                    if code == 506 { list_push(r, ar_t(q), ar_i(q), ar_f(q)) }
+                    if code == 507 { list_push(r, ar_t(q + 1), ar_i(q + 1), ar_f(q + 1)) }
                     if code == 508 {
                         pilot tu = tuple_new(2)
-                        pilot ts = ob_start[tu]
-                        pilot q2 = ob_start[id] + e * 2
-                        slot_set(ts, ar_t[q2], ar_i[q2], ar_f[q2])
-                        slot_set(ts + 1, ar_t[q2 + 1], ar_i[q2 + 1], ar_f[q2 + 1])
+                        pilot ts = ob_start(tu)
+                        pilot q2 = ob_start(id) + e * 2
+                        slot_set(ts, ar_t(q2), ar_i(q2), ar_f(q2))
+                        slot_set(ts + 1, ar_t(q2 + 1), ar_i(q2 + 1), ar_f(q2 + 1))
                         list_push(r, T_TUPLE, tu, 0.0)
                     }
                 }
@@ -6976,18 +8170,18 @@ task nat_map(code: int) -> void {
             ret_list(r)
         }
         507 -> {
-            pilot r = list_new(ob_c[id])
-            for each e in 0..ob_len[id] {
-                pilot q = ob_start[id] + e * 2
-                if ar_t[q] != T_TOMB {
-                    if code == 506 { list_push(r, ar_t[q], ar_i[q], ar_f[q]) }
-                    if code == 507 { list_push(r, ar_t[q + 1], ar_i[q + 1], ar_f[q + 1]) }
+            pilot r = list_new(ob_c(id))
+            for each e in 0..ob_len(id) {
+                pilot q = ob_start(id) + e * 2
+                if ar_t(q) != T_TOMB {
+                    if code == 506 { list_push(r, ar_t(q), ar_i(q), ar_f(q)) }
+                    if code == 507 { list_push(r, ar_t(q + 1), ar_i(q + 1), ar_f(q + 1)) }
                     if code == 508 {
                         pilot tu = tuple_new(2)
-                        pilot ts = ob_start[tu]
-                        pilot q2 = ob_start[id] + e * 2
-                        slot_set(ts, ar_t[q2], ar_i[q2], ar_f[q2])
-                        slot_set(ts + 1, ar_t[q2 + 1], ar_i[q2 + 1], ar_f[q2 + 1])
+                        pilot ts = ob_start(tu)
+                        pilot q2 = ob_start(id) + e * 2
+                        slot_set(ts, ar_t(q2), ar_i(q2), ar_f(q2))
+                        slot_set(ts + 1, ar_t(q2 + 1), ar_i(q2 + 1), ar_f(q2 + 1))
                         list_push(r, T_TUPLE, tu, 0.0)
                     }
                 }
@@ -6995,18 +8189,18 @@ task nat_map(code: int) -> void {
             ret_list(r)
         }
         508 -> {
-            pilot r = list_new(ob_c[id])
-            for each e in 0..ob_len[id] {
-                pilot q = ob_start[id] + e * 2
-                if ar_t[q] != T_TOMB {
-                    if code == 506 { list_push(r, ar_t[q], ar_i[q], ar_f[q]) }
-                    if code == 507 { list_push(r, ar_t[q + 1], ar_i[q + 1], ar_f[q + 1]) }
+            pilot r = list_new(ob_c(id))
+            for each e in 0..ob_len(id) {
+                pilot q = ob_start(id) + e * 2
+                if ar_t(q) != T_TOMB {
+                    if code == 506 { list_push(r, ar_t(q), ar_i(q), ar_f(q)) }
+                    if code == 507 { list_push(r, ar_t(q + 1), ar_i(q + 1), ar_f(q + 1)) }
                     if code == 508 {
                         pilot tu = tuple_new(2)
-                        pilot ts = ob_start[tu]
-                        pilot q2 = ob_start[id] + e * 2
-                        slot_set(ts, ar_t[q2], ar_i[q2], ar_f[q2])
-                        slot_set(ts + 1, ar_t[q2 + 1], ar_i[q2 + 1], ar_f[q2 + 1])
+                        pilot ts = ob_start(tu)
+                        pilot q2 = ob_start(id) + e * 2
+                        slot_set(ts, ar_t(q2), ar_i(q2), ar_f(q2))
+                        slot_set(ts + 1, ar_t(q2 + 1), ar_i(q2 + 1), ar_f(q2 + 1))
                         list_push(r, T_TUPLE, tu, 0.0)
                     }
                 }
@@ -7014,18 +8208,18 @@ task nat_map(code: int) -> void {
             ret_list(r)
         }
         509 -> {
-            pilot r = map_new(ob_c[id])
-            for each e in 0..ob_len[id] {
-                pilot q = ob_start[id] + e * 2
-                if ar_t[q] != T_TOMB { map_set(r, ar_t[q], ar_i[q], ar_f[q], ar_t[q + 1], ar_i[q + 1], ar_f[q + 1]) }
+            pilot r = map_new(ob_c(id))
+            for each e in 0..ob_len(id) {
+                pilot q = ob_start(id) + e * 2
+                if ar_t(q) != T_TOMB { map_set(r, ar_t(q), ar_i(q), ar_f(q), ar_t(q + 1), ar_i(q + 1), ar_f(q + 1)) }
             }
             ret_v(T_MAP, r, 0.0)
         }
         510 -> {
-            ob_len[id] = 0
-            ob_c[id] = 0
-            pilot idx = ob_a[id]
-            for each k in 0..ob_b[id] { ar_i[idx + k] = 0 }
+            ob_len_set(id, 0)
+            ob_c_set(id, 0)
+            pilot idx = ob_a(id)
+            for each k in 0..ob_b(id) { ar_i_set(idx + k, 0) }
         }
         _ -> { curse("internal: bad native {code}") }
     }
@@ -7041,35 +8235,35 @@ task nat_misc(code: int) -> void {
         603 -> { ret_bool(t == T_ERR) }
         604 -> {
             if t == T_SOME or t == T_OK {
-                pilot q = ob_start[i]
-                ret_v(ar_t[q], ar_i[q], ar_f[q])
+                pilot q = ob_start(i)
+                ret_v(ar_t(q), ar_i(q), ar_f(q))
             } else if t == T_ERR {
-                pilot q = ob_start[i]
-                curse("unwrap on err: " + show(ar_t[q], ar_i[q], ar_f[q], false))
+                pilot q = ob_start(i)
+                curse("unwrap on err: " + show(ar_t(q), ar_i(q), ar_f(q), false))
             } else {
                 curse("unwrap on nobody. Nobody was home.")
             }
         }
         605 -> {
             if t == T_SOME or t == T_OK {
-                pilot q = ob_start[i]
-                ret_v(ar_t[q], ar_i[q], ar_f[q])
+                pilot q = ob_start(i)
+                ret_v(ar_t(q), ar_i(q), ar_f(q))
             } else {
                 ret_v(at_t(1), at_i(1), at_f(1))
             }
         }
-        700 -> { ret_int(ob_len[i]) }
+        700 -> { ret_int(ob_len(i)) }
         701 -> {
-            if t == T_FUNC { ret_word(nm_text[pr_name[ob_a[i]]]) } else { ret_word(nt_name[i]) }
+            if t == T_FUNC { ret_word(nm_text[pr_name[ob_a(i)]]) } else { ret_word(nt_name[i]) }
         }
         702 -> {
-            if t == T_FUNC { ret_int(pr_arity[ob_a[i]]) } else { ret_int(nt_arity[i]) }
+            if t == T_FUNC { ret_int(pr_arity[ob_a(i)]) } else { ret_int(nt_arity[i]) }
         }
         703 -> {
             pilot r = list_new(4)
-            pilot mut v = ob_a[i]
-            pilot hi = ob_b[i]
-            pilot incl = ob_c[i] == 1
+            pilot mut v = ob_a(i)
+            pilot hi = ob_b(i)
+            pilot incl = ob_c(i) == 1
             repeat while v < hi or (incl and v == hi) {
                 list_push(r, T_INT, v, 0.0)
                 if v == INT_MAX { break }
@@ -7078,8 +8272,8 @@ task nat_misc(code: int) -> void {
             ret_list(r)
         }
         704 -> {
-            pilot mut n = ob_b[i] - ob_a[i]
-            if ob_c[i] == 1 { n += 1 }
+            pilot mut n = ob_b(i) - ob_a(i)
+            if ob_c(i) == 1 { n += 1 }
             if n < 0 { n = 0 }
             ret_int(n)
         }
@@ -7090,7 +8284,7 @@ task nat_misc(code: int) -> void {
             }
             pilot dc = at_i(1)
             if t == T_INST or t == T_VAR {
-                pilot ty = ob_a[i]
+                pilot ty = ob_a(i)
                 ret_bool(implements(ty, dc) or (t == T_VAR and implements(ty_parent[ty], dc)))
             } else {
                 ret_bool(false)
@@ -7215,7 +8409,7 @@ task nat_math(code: int) -> void {
                 push_v(T_INT, at_i(1), 0.0)
                 binary(OP_POW)
                 sp -= 1
-                ret_v(vs_t[sp], vs_i[sp], vs_f[sp])
+                ret_v(vs_t(sp), vs_i(sp), vs_f(sp))
             } else {
                 ret_num(math::pow(at_num(0), at_num(1)))
             }
@@ -7522,7 +8716,7 @@ task jp_value(depth: int) -> void {
             jp_value(depth + 1)
             if jp_err != "" { give back }
             sp -= 1
-            map_set(id, T_WORD, k, 0.0, vs_t[sp], vs_i[sp], vs_f[sp])
+            map_set(id, T_WORD, k, 0.0, vs_t(sp), vs_i(sp), vs_f(sp))
             jp_ws()
             if jp_peek() == 44 {
                 jp_pos += 1
@@ -7649,40 +8843,40 @@ task json_write(b: ByteBuffer, t: int, i: int, f: num, indent: int, depth: int) 
     else if t == T_WORD { json_quote(b, st_text[i]) }
     else if t == T_LIST or t == T_TUPLE {
         b.write_byte(91)
-        pilot s = ob_start[i]
-        for each k in 0..ob_len[i] {
+        pilot s = ob_start(i)
+        for each k in 0..ob_len(i) {
             if k > 0 { b.write_byte(44) }
             json_nl(b, indent, depth + 1)
-            json_write(b, ar_t[s + k], ar_i[s + k], ar_f[s + k], indent, depth + 1)
+            json_write(b, ar_t(s + k), ar_i(s + k), ar_f(s + k), indent, depth + 1)
         }
-        if ob_len[i] > 0 { json_nl(b, indent, depth) }
+        if ob_len(i) > 0 { json_nl(b, indent, depth) }
         b.write_byte(93)
     }
     else if t == T_MAP {
         b.write_byte(123)
-        pilot s = ob_start[i]
+        pilot s = ob_start(i)
         pilot mut firstk = true
-        for each e in 0..ob_len[i] {
+        for each e in 0..ob_len(i) {
             pilot q = s + e * 2
-            if ar_t[q] != T_TOMB {
+            if ar_t(q) != T_TOMB {
                 if not firstk { b.write_byte(44) }
                 firstk = false
                 json_nl(b, indent, depth + 1)
-                json_quote(b, show(ar_t[q], ar_i[q], ar_f[q], false))
+                json_quote(b, show(ar_t(q), ar_i(q), ar_f(q), false))
                 b.write_byte(58)
                 if indent > 0 { b.write_byte(32) }
-                json_write(b, ar_t[q + 1], ar_i[q + 1], ar_f[q + 1], indent, depth + 1)
+                json_write(b, ar_t(q + 1), ar_i(q + 1), ar_f(q + 1), indent, depth + 1)
             }
         }
         if not firstk { json_nl(b, indent, depth) }
         b.write_byte(125)
     }
     else if t == T_SOME or t == T_OK or t == T_ERR {
-        pilot s = ob_start[i]
-        json_write(b, ar_t[s], ar_i[s], ar_f[s], indent, depth)
+        pilot s = ob_start(i)
+        json_write(b, ar_t(s), ar_i(s), ar_f(s), indent, depth)
     }
     else if t == T_INST or t == T_VAR {
-        pilot ty = ob_a[i]
+        pilot ty = ob_a(i)
         b.write_byte(123)
         pilot mut firstk = true
         if t == T_VAR {
@@ -7693,7 +8887,7 @@ task json_write(b: ByteBuffer, t: int, i: int, f: num, indent: int, depth: int) 
             json_quote(b, nm_text[ty_name[ty]])
             firstk = false
         }
-        pilot s = ob_start[i]
+        pilot s = ob_start(i)
         for each k in 0..ty_fcount[ty] {
             if not firstk { b.write_byte(44) }
             firstk = false
@@ -7701,7 +8895,7 @@ task json_write(b: ByteBuffer, t: int, i: int, f: num, indent: int, depth: int) 
             json_quote(b, nm_text[tf_name[ty_fstart[ty] + k]])
             b.write_byte(58)
             if indent > 0 { b.write_byte(32) }
-            json_write(b, ar_t[s + k], ar_i[s + k], ar_f[s + k], indent, depth + 1)
+            json_write(b, ar_t(s + k), ar_i(s + k), ar_f(s + k), indent, depth + 1)
         }
         if not firstk { json_nl(b, indent, depth) }
         b.write_byte(125)
@@ -7740,7 +8934,7 @@ task nat_json(code: int) -> void {
         if not need_t("json::parse", 0, T_WORD, "a word") { give back }
         if json_parse_push(at_word(0)) {
             sp -= 1
-            ret_ok(vs_t[sp], vs_i[sp], vs_f[sp])
+            ret_ok(vs_t(sp), vs_i(sp), vs_f(sp))
         } else {
             ret_err_word(jp_err)
         }
@@ -7778,31 +8972,24 @@ task fks_reset_state() -> void {
     st_text.clear()
     st_perm.clear()
     st_mark.clear()
+    st_hash.clear()
     st_free.clear()
     st_live = 0
-    ob_kind.clear()
-    ob_a.clear()
-    ob_b.clear()
-    ob_c.clear()
-    ob_start.clear()
-    ob_len.clear()
-    ob_cap.clear()
-    ob_mark.clear()
-    ob_free.clear()
+    ob_count = 0
+    ob_free = 0 - 1
     ob_live = 0
-    ar_t.clear()
-    ar_i.clear()
-    ar_f.clear()
+    -- the next arena must start out zeroed
+    if ar_m != 0 { ffi::free(ar_m) }
+    ar_m = 0
+    ar_len = 0
+    ar_room = 0
     gc_alloc = 0
     gc_wanted = false
     gc_threshold = 262144
-    sp = 0
+    sp = STACK0
+    stack_room(1024)
     fp = 0 - 1
     pc = 0
-    gl_t.clear()
-    gl_i.clear()
-    gl_f.clear()
-    gl_def.clear()
     gl_fixed.clear()
     gl_name.clear()
     vm_status = FKS_DONE
@@ -7813,6 +9000,7 @@ task fks_reset_state() -> void {
     budget_depth = 10000
     budget_cells = 0
     cd.clear()
+    cd_synced = 0
     cd_line.clear()
     cd_file.clear()
     sf_name.clear()
@@ -7897,7 +9085,7 @@ task builtin_doctrine(name: word, method: word) -> void {
 
 task prelude_method(tag: int, name: word, global_name: word) -> void {
     pilot g = global_slot(name_id(global_name))
-    mt_set(OWN_BUILTIN + tag, name_id(name), gl_t[g], gl_i[g])
+    mt_set(OWN_BUILTIN + tag, name_id(name), vs_t(g + 1), vs_i(g + 1))
 }
 
 -- drops every script, value and binding: a fresh VM
@@ -7908,6 +9096,9 @@ task fks_reset() -> void {
     N_MAIN = name_id("main")
     N_ARGS = name_id("__args")
     N_TMP = name_id(" tmp")
+    -- fks_run sets the args, so their slot must exist before scripts fill up
+    vs_t_set(GLOBALS_MAX + 1, T_UNDEF)
+    global_slot(N_ARGS)
     std_install()
     builtin_doctrine("Add", "add")
     builtin_doctrine("Sub", "sub")
@@ -7943,6 +9134,14 @@ task ensure_ready() -> void {
     if not api_ready { fks_reset() }
 }
 
+-- the slot for a name the host sets, or -1 with fks_error() set
+task global_room(name: word) -> int {
+    pilot g = global_slot(name_id(name))
+    if g < GLOBALS_MAX { give back g }
+    api_error = "no room for {name}: a VM holds at most {GLOBALS_MAX} top-level names"
+    give back 0 - 1
+}
+
 -- limits per run; 0 = no limit
 task fks_set_budget(steps: int, memory_cells: int, depth: int) -> void {
     ensure_ready()
@@ -7963,12 +9162,14 @@ task fks_grant_all() -> void {
     fks_grant("random")
 }
 
--- a task scripts can call that the host answers: ns::name, or name if ns is ""
+-- a task scripts can call that the host answers: ns::name, or name if ns is
+-- "". With no room for another top-level name it only sets fks_error().
 task fks_host_task(ns: word, name: word, arity: int) -> void {
     ensure_ready()
     if ns == "" {
-        pilot n = native_new(name, 0, arity, 1)
-        global_set(global_slot(name_id(name)), T_NATIVE, n, 0.0)
+        pilot g = global_room(name)
+        if g < 0 { give back }
+        global_set(g, T_NATIVE, native_new(name, 0, arity, 1), 0.0)
         give back
     }
     pilot k = ns_new(ns, "")
@@ -8017,12 +9218,12 @@ task fks_load(name: word, source: word) -> bool {
 task finish_run(st: int) -> int {
     if st == FKS_CURSED {
         set_error_from_vm()
-        sp = 0
+        sp = STACK0
         fp = 0 - 1
         open_upv.clear()
     }
-    if st == FKS_DONE and fp >= 0 and fr_host[fp] != FR_HOST {
-        sp = 0
+    if st == FKS_DONE and fp >= 0 and fr_host(fp) != FR_HOST {
+        sp = STACK0
         fp = 0 - 1
     }
     give back st
@@ -8038,14 +9239,14 @@ task fks_run() -> int {
     pilot args = list_new(script_args.length())
     for each k in 0..script_args.length() { list_push_word(args, script_args[k]) }
     global_set(global_slot(N_ARGS), T_LIST, args, 0.0)
-    sp = 0
+    sp = STACK0
     fp = 0 - 1
     open_upv.clear()
     pilot entry = api_entry
     api_entry = 0 - 1
     if budget_steps > 0 { steps_left = budget_steps }
     stack_room(64)
-    push_frame(0 - 1, 0, 0, FR_NORMAL, entry)
+    push_frame(0 - 1, STACK0, STACK0, FR_NORMAL, entry)
     give back finish_run(vm_loop())
 }
 
@@ -8083,9 +9284,9 @@ task fks_push_nobody() -> void {
 task fks_push_json(w: word) -> bool {
     if not json_parse_push(w) { give back false }
     sp -= 1
-    pa_t.push(vs_t[sp])
-    pa_i.push(vs_i[sp])
-    pa_f.push(vs_f[sp])
+    pa_t.push(vs_t(sp))
+    pa_i.push(vs_i(sp))
+    pa_f.push(vs_f(sp))
     give back true
 }
 
@@ -8104,11 +9305,11 @@ task fks_call(task_name: word, argc: int) -> int {
         pa_f.clear()
         give back FKS_LOAD_ERROR
     }
-    sp = 0
+    sp = STACK0
     fp = 0 - 1
     open_upv.clear()
     pilot g = nm_glob[name_id(task_name)]
-    if g < 0 or gl_def[g] == 0 {
+    if g < 0 or vs_t(g + 1) == T_UNDEF {
         api_error = "the script has no task named {task_name}"
         pa_t.clear()
         pa_i.clear()
@@ -8116,22 +9317,22 @@ task fks_call(task_name: word, argc: int) -> int {
         give back FKS_LOAD_ERROR
     }
     stack_room(argc + 64)
-    push_v(gl_t[g], gl_i[g], gl_f[g])
+    push_v(vs_t(g + 1), vs_i(g + 1), vs_f(g + 1))
     for each k in 0..argc { push_v(pa_t[k], pa_i[k], pa_f[k]) }
     pa_t.clear()
     pa_i.clear()
     pa_f.clear()
     if budget_steps > 0 { steps_left = budget_steps }
     vm_status = ST_RUN
-    pilot t = vs_t[0]
+    pilot t = vs_t(STACK0)
     if t == T_FUNC {
-        if not call_func(vs_i[0], argc, 0, FR_HOST) { give back finish_run(FKS_CURSED) }
+        if not call_func(vs_i(STACK0), argc, STACK0, FR_HOST) { give back finish_run(FKS_CURSED) }
         give back finish_run(vm_loop())
     }
     if t == T_NATIVE {
-        call_native(vs_i[0], 1, argc, 0)
+        call_native(vs_i(STACK0), STACK0 + 1, argc, STACK0)
         if vm_status == ST_RUN {
-            sp = 0
+            sp = STACK0
             vm_status = FKS_DONE
         }
         give back finish_run(vm_status)
@@ -8166,28 +9367,28 @@ task fks_resume() -> int {
 task fks_status() -> int { give back vm_status }
 task fks_host_name() -> word { give back hc_name }
 task fks_arg_count() -> int { give back hc_argc }
-task fks_arg_type(i: int) -> word { give back type_name(vs_t[hc_base + i], vs_i[hc_base + i]) }
+task fks_arg_type(i: int) -> word { give back type_name(vs_t(hc_base + i), vs_i(hc_base + i)) }
 task fks_arg_int(i: int) -> int {
     pilot q = hc_base + i
-    if vs_t[q] == T_INT { give back vs_i[q] }
-    if vs_t[q] == T_NUM and num_to_int_ok(vs_f[q]) { give back vs_f[q].to_int() }
+    if vs_t(q) == T_INT { give back vs_i(q) }
+    if vs_t(q) == T_NUM and num_to_int_ok(vs_f(q)) { give back vs_f(q).to_int() }
     give back 0
 }
 task fks_arg_num(i: int) -> num {
     pilot q = hc_base + i
-    give back as_num(vs_t[q], vs_i[q], vs_f[q])
+    give back as_num(vs_t(q), vs_i(q), vs_f(q))
 }
 task fks_arg_word(i: int) -> word {
     pilot q = hc_base + i
-    give back show(vs_t[q], vs_i[q], vs_f[q], false)
+    give back show(vs_t(q), vs_i(q), vs_f(q), false)
 }
 task fks_arg_bool(i: int) -> bool {
     pilot q = hc_base + i
-    give back vs_t[q] == T_BOOL and vs_i[q] == 1
+    give back vs_t(q) == T_BOOL and vs_i(q) == 1
 }
 task fks_arg_json(i: int) -> word {
     pilot q = hc_base + i
-    give back json_text(vs_t[q], vs_i[q], vs_f[q], 0)
+    give back json_text(vs_t(q), vs_i(q), vs_f(q), 0)
 }
 
 task fks_return_int(n: int) -> void { ret_int(n) }
@@ -8203,7 +9404,7 @@ task fks_return_json(w: word) -> bool {
         give back false
     }
     sp -= 1
-    ret_v(vs_t[sp], vs_i[sp], vs_f[sp])
+    ret_v(vs_t(sp), vs_i(sp), vs_f(sp))
     give back true
 }
 
@@ -8219,15 +9420,17 @@ task fks_result_json() -> word { give back json_text(rt, ri, rf, 0) }
 
 task fks_global_json(name: word) -> word {
     pilot g = nm_glob[name_id(name)]
-    if g < 0 or gl_def[g] == 0 { give back "null" }
-    give back json_text(gl_t[g], gl_i[g], gl_f[g], 0)
+    if g < 0 or vs_t(g + 1) == T_UNDEF { give back "null" }
+    give back json_text(vs_t(g + 1), vs_i(g + 1), vs_f(g + 1), 0)
 }
 
 task fks_set_global_json(name: word, w: word) -> bool {
     ensure_ready()
     if not json_parse_push(w) { give back false }
     sp -= 1
-    global_set(global_slot(name_id(name)), vs_t[sp], vs_i[sp], vs_f[sp])
+    pilot g = global_room(name)
+    if g < 0 { give back false }
+    global_set(g, vs_t(sp), vs_i(sp), vs_f(sp))
     give back true
 }
 
@@ -8258,7 +9461,7 @@ task fks_clear_warnings() -> void { api_warnings.clear() }
 
 -- gc statistics for tests and hosts
 task fks_collect() -> void { gc_collect() }
-task fks_heap_cells() -> int { give back ar_t.length() }
+task fks_heap_cells() -> int { give back ar_len }
 task fks_live_objects() -> int { give back ob_live }
 
 

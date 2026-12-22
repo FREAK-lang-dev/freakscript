@@ -1,0 +1,19 @@
+task sieve(n) {
+    pilot marks = []
+    for each i in 0..n + 1 { marks.push(true) }
+    pilot mut count = 0
+    pilot mut i = 2
+    while i <= n {
+        if marks[i] {
+            count += 1
+            pilot mut j = i * i
+            while j <= n {
+                marks[j] = false
+                j += i
+            }
+        }
+        i += 1
+    }
+    give back count
+}
+say sieve(200000)

@@ -1,0 +1,14 @@
+shape Acc { total: int }
+impl Acc {
+    task add(self, n) { self.total += n }
+    task get(self) { give back self.total }
+}
+pilot a = Acc { total: 0 }
+pilot step = |x| x + 1
+pilot mut k = 0
+for each i in 0..150000 {
+    a.add(i)
+    k = step(k)
+}
+say a.get()
+say k

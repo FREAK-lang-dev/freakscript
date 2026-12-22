@@ -613,7 +613,7 @@ if st == FKS_CURSED { say_err fks_error() }
 | Task | Does |
 |---|---|
 | `fks_reset()` | drops every script, value and binding; a fresh VM |
-| `fks_set_budget(steps, memory_cells, depth)` | limits per run; 0 = no limit. Hitting one is a curse |
+| `fks_set_budget(steps, memory_cells, depth)` | limits per run; 0 = no limit. Hitting one is a curse. A step is one VM instruction; every loop round and every call costs at least one, but how many a line takes may change between releases |
 | `fks_grant(capability)` | `"fs"`, `"process"`, `"time"`, `"random"` |
 | `fks_load(name, source) -> bool` | compiles a script; false + `fks_error()` on a load error |
 | `fks_run() -> int` | runs the loaded script's top level (and `main`) |
@@ -711,12 +711,24 @@ FREAK bible). `FREAKSCRIPT_PLAIN=1` drops the cast line and colours.
 
 ## 18. Implementation notes (informative)
 
-- One FREAK package: `lex.fk` (tokens), `compile.fk` (single-pass Pratt
-  compiler to bytecode with resolved locals and Lua-style upvalues),
-  `vm.fk` (the "shikigami" stack VM), `lib.fk` (std), `api.fk` (embedding).
-- Values are (tag, int payload, num payload) triples in parallel columns.
-  Lists, maps, shapes, closures and boxes live in an object table whose
-  slots point into a shared element arena. Words live in a string pool.
+- One FREAK package: `lex.fk` (tokens), `core.fk` (single-pass Pratt
+  compiler to bytecode with resolved locals and Lua-style upvalues, the
+  "shikigami" VM, std, embedding), `prelude.fks` (callback methods).
+- The compiler first emits plain stack bytecode. A second pass fuses it, one
+  task at a time, into packed instructions: one int with an opcode, two
+  operands and a destination. An operand names the stack top, a global, a
+  constant, a small int or a local, so `n - 1` or `i < 10` runs without
+  pushing anything. An instruction whose fast path doesn't fit (a doctrine
+  operator, an overflow, a wrong type) pushes its operands and runs the
+  plain one, so there is one definition of what an operator means.
+- Field reads and writes, method calls and shape literals remember the type
+  they saw last next to the instruction.
+- Values are 16-byte cells: a tag and a payload (an int, or a num's bits).
+  Globals and constants sit below the value stack in the same block, which
+  is why a script holds at most 16382 top-level names. Lists, maps, shapes,
+  closures and boxes live in an object table whose slots point into a
+  shared element arena. These blocks are raw memory (`std::ffi`); words live
+  in a string pool.
 - Host calls stop the VM loop and return `FKS_HOST`; the explicit VM stack
   makes resuming trivial. The same property gives budgets and, later, async.
 - Garbage collection: mark-sweep with arena compaction, run between host

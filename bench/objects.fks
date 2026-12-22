@@ -1,0 +1,7 @@
+shape Point { x: int, y: int }
+pilot mut acc = 0
+for each i in 0..200000 {
+    pilot p = Point { x: i, y: i + 1 }
+    acc += p.x + p.y
+}
+say acc

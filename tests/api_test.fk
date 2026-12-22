@@ -85,4 +85,18 @@ task main() {
     fks_run()
     fks_collect()
     test_assert("heap shrinks after a collection", fks_heap_cells() < 100000)
+
+    -- no room for more top-level names: refused, and nobody else's is touched
+    fks_reset()
+    fks_capture_output(true)
+    pilot many = ByteBuffer::new()
+    for each i in 0..16400 { many.write_word("pilot v{i}: int = {i}\nv{i} += 1\n") }
+    test_assert("too many names is a load error", not fks_load("many.fks", many.to_word()))
+    test_assert("a full VM refuses a new global", not fks_set_global_json("fresh", "1"))
+    test_assert("and says why", fks_error().starts_with("no room for fresh"))
+    fks_host_task("", "late", 0)
+    test_assert("a full VM refuses a host task", fks_error().starts_with("no room for late"))
+    test_assert("a full VM still runs", fks_load("ok.fks", "say 1 + 1") and fks_run() == 0)
+    test_assert("with its builtins", fks_load("ok.fks", "say type_of(2)") and fks_run() == 0 and fks_output() == "2\nint\n")
+    fks_capture_output(false)
 }
