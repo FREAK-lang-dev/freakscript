@@ -4070,15 +4070,15 @@ task call_func(f: int, argc: int, ret: int, kind: int) -> bool {
     pilot mut how = ob_b(f)
     if how == 0 {
         pilot proto = ob_a(f)
-        how = (pr_entry[proto] << 16) | pr_arity[proto]
+        how = (pr_entry[proto] << 32) | pr_arity[proto]
         ob_b_set(f, how)
     }
-    if how & 65535 != argc {
+    if how & 4294967295 != argc {
         pilot proto = ob_a(f)
         arity_curse(nm_text[pr_name[proto]], pr_arity[proto], argc)
         give back false
     }
-    give back push_frame(f, sp - argc, ret, kind, how >> 16)
+    give back push_frame(f, sp - argc, ret, kind, how >> 32)
 }
 
 -- the result of a native call or host answer lands in slot ret
