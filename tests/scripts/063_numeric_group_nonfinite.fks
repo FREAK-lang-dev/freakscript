@@ -1,0 +1,7 @@
+task diff(a,b,c,d) => a*b - c*d
+pilot n = diff(0.0, 2.0, 0.0, 0.0 / 0.0)
+say n != n
+pilot p = diff(1.0 / 0.0, 2.0, 1.0, 1.0)
+say p > 0
+--> true
+--> true

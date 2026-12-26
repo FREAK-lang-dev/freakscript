@@ -1,0 +1,16 @@
+task pair(a,b,c,d) => a*b + c*d
+task difference(a,b,c,d) => a*b - c*d
+task chain(a,b,c,d) => a*b*c + d
+say pair(1.25,2.0,3.0,4.0)
+say difference(1.25,2.0,3.0,4.0)
+say chain(1.25,2.0,3.0,4.0)
+-- Integer and mixed numeric inputs use the exact original path.
+say pair(2,3,4,5)
+say chain(2.0,3,4.0,5)
+say pair(0.0,0.0,0.0,0.0)
+--> 14.5
+--> -9.5
+--> 11.5
+--> 26
+--> 29
+--> 0

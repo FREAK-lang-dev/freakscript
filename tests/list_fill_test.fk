@@ -1,0 +1,28 @@
+use self::core::{fks_reset, fks_load, fks_run, fks_set_budget, fks_global_json, fks_error, fks_error_line, fks_error_source_line}
+use std::test::{test_assert}
+
+task main() {
+    pilot code = "pilot cells = [false, false, false, false]\ntask fill(limit, stride) \{\n    pilot mut k = 0\n    while k <= limit \{\n        cells[k] = true\n        k += stride\n    \}\n    give back k\n\}\n"
+    -- A budgeted run is intentionally left on the exact original path.
+    -- Compare every interruption boundary when changing the fused loop.
+    for each n in 1..40 {
+        fks_reset()
+        test_assert("budget fixture loads", fks_load("fill.fks", code))
+        test_assert("budget fixture initializes", fks_run() == 0)
+        fks_set_budget(n, 0, 0)
+        -- The function takes arguments, pushed explicitly by the outer code.
+        pilot source = "fill(3, 1)\n"
+        test_assert("budget invocation loads", fks_load("call.fks", source))
+        pilot st = fks_run()
+        if st == 2 { test_assert("only step exhaustion interrupts valid fill", fks_error().starts_with("Out of steps")) }
+        else { test_assert("successful budgeted fill finished", st == 0 and fks_global_json("cells") == "[true,true,true,true]") }
+        say "{n}: {st}: " + fks_global_json("cells") + ": " + fks_error() + ": " + fks_error_line().to_word() + ": " + fks_error_source_line()
+    }
+
+    fks_reset()
+    test_assert("partial-write fixture loads", fks_load("fill.fks", code))
+    test_assert("partial-write fixture initializes", fks_run() == 0)
+    test_assert("out-of-range invocation loads", fks_load("call.fks", "fill(4, 1)\n"))
+    test_assert("invalid bound refuses at actual store", fks_run() == 2 and fks_error().starts_with("index 4 is out of range") and fks_error_line() == 5)
+    test_assert("guard fallback preserves preceding writes", fks_global_json("cells") == "[true,true,true,true]")
+}

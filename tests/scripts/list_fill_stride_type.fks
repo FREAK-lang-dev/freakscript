@@ -1,0 +1,9 @@
+task fill(xs, stride) {
+    pilot mut k = 0
+    while k < 2 {
+        xs[k] = true
+        k += stride
+    }
+}
+fill([false, false], "bad")
+--! can't add int and word

@@ -1,0 +1,20 @@
+task fill(xs, limit, value) {
+    pilot mut k = 0
+    while k < limit {
+        xs[k] = value
+        k += 1
+    }
+    give back k
+}
+pilot xs = []
+for each i in 0..40000 { xs.push([i, "r{i}"]) }
+pilot alias = xs
+pilot kept = ["kept"]
+say fill(xs, xs.length(), kept)
+for each i in 0..100000 { pilot junk = [i, i, i, i] }
+kept[0] = "changed"
+say alias[0]
+say alias[39999]
+--> 40000
+--> ["changed"]
+--> ["changed"]
