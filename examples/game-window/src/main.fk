@@ -1,6 +1,28 @@
 -- Optional Windows host using the existing std::ui implementation.
-use freakscript::{game_load, game_step, game_set_key, game_clear_keys, game_error}
+use freakscript::{game_load, game_step, game_set_key, game_clear_keys, game_error, game_audio_add_file, game_audio_active, game_audio_mix, game_audio_sample_rate, game_audio_frame_bytes}
 use std::ui::{event_quit, event_key, event_focus, key_a, key_z, key_left, key_right, key_up, key_down, key_space, key_enter, key_escape}
+
+-- The optional WinMM transport is only linked by this Windows example.
+extern task fks_wave_open(rate: int, frame_bytes: int, frames: int) -> int
+extern task fks_wave_free_slots() -> int
+extern task fks_wave_submit(pcm: ByteBuffer) -> int
+extern task fks_wave_close() -> int
+
+-- 5 ms at the mixer rate. Four device buffers form a 20 ms queue at most;
+-- actual hardware latency and underruns must be measured independently.
+fixed pilot AUDIO_BLOCK_MS = 5
+fixed pilot MS_PER_SECOND = 1000
+
+task pump_audio(frames: int, pcm: ByteBuffer) -> bool {
+    pilot slots = fks_wave_free_slots()
+    if slots < 0 { give back false }
+    repeat slots times {
+        if not game_audio_active() { break }
+        if not game_audio_mix(frames, pcm) { give back false }
+        if fks_wave_submit(pcm) != 1 { give back false }
+    }
+    give back true
+}
 
 -- Default 160x90 retro canvas, magnified to a 640x360 client area.
 fixed pilot DEFAULT_WIDTH = 160
@@ -37,15 +59,15 @@ task poll(handle: int) -> bool {
 
 task main() -> int {
     pilot argc = process::args_count()
-    if argc != 2 and argc != 5 {
-        say_err("usage: fks-game-window script.fks [width height scale]")
+    if argc != 2 and argc < 5 {
+        say_err("usage: fks-game-window script.fks [width height scale [wav ...]]")
         give back 2
     }
     pilot path = process::arg(1)
     pilot mut width = DEFAULT_WIDTH
     pilot mut height = DEFAULT_HEIGHT
     pilot mut scale = DEFAULT_SCALE
-    if argc == 5 {
+    if argc >= 5 {
         width = process::arg(2).to_int()
         height = process::arg(3).to_int()
         scale = process::arg(4).to_int()
@@ -63,10 +85,31 @@ task main() -> int {
         say_err(game_error())
         give back 1
     }
+    -- Every path is selected explicitly by the launching user, before the
+    -- first frame. The script can play only these preloaded names.
+    pilot audio_enabled = argc > 5
+    for each i in 5..argc {
+        pilot asset = process::arg(i)
+        if not game_audio_add_file(asset, asset) {
+            say_err("could not admit WAV: " + asset)
+            give back 1
+        }
+    }
+    pilot rate = game_audio_sample_rate()
+    pilot block_frames = rate * AUDIO_BLOCK_MS / MS_PER_SECOND
+    if audio_enabled and fks_wave_open(rate, game_audio_frame_bytes(), block_frames) != 1 {
+        say_err("could not open WinMM audio device")
+        give back 1
+    }
     pilot handle = ui::create_window("FreakScript Game", width * scale, height * scale, 0)
-    if handle == 0 { say_err("could not create window")
-        give back 1 }
+    if handle == 0 {
+        if audio_enabled { fks_wave_close() }
+        say_err("could not create window")
+        give back 1
+    }
     pilot out = ByteBuffer::new()
+    pilot pcm = ByteBuffer::new()
+    pilot mut audio_failed = false
     pilot mut last = time::monotonic_ns()
     pilot mut status = 0
     repeat while poll(handle) {
@@ -77,12 +120,22 @@ task main() -> int {
         -- Carry the fractional millisecond into the next iteration.
         last = now - elapsed % NS_PER_MS
         if status != 0 { break }
+        if audio_enabled and not pump_audio(block_frames, pcm) {
+            audio_failed = true
+            break
+        }
         ui::begin_frame(handle)
         ui::draw_pixels(handle, 0, 0, width * scale, height * scale, out)
         ui::end_frame(handle)
     }
     out.release()
+    pcm.release()
     ui::destroy_window(handle)
+    if audio_enabled and fks_wave_close() != 1 { audio_failed = true }
+    if audio_failed {
+        say_err("WinMM audio transport failed")
+        give back 1
+    }
     if status == 2 { say_err(game_error())
         give back 1 }
     give back 0
