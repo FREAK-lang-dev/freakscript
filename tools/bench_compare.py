@@ -30,6 +30,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", required=True)
     parser.add_argument("--candidate", required=True)
+    parser.add_argument("--reference", help="optional earlier FREAK checkpoint in the same cohort")
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--blocks", type=int, default=21)
     parser.add_argument("--seed", type=int, default=82)
@@ -37,10 +38,13 @@ def main():
     parser.add_argument("--toolchain", default="unspecified")
     parser.add_argument("--baseline-revision", default="unspecified")
     parser.add_argument("--candidate-revision", default="unspecified")
+    parser.add_argument("--reference-revision", default="unspecified")
     a = parser.parse_args()
     if a.blocks < 1:
         parser.error("--blocks must be positive")
     programs = {"baseline": executable(a.baseline), "candidate": executable(a.candidate), "python": executable(a.python)}
+    if a.reference:
+        programs["reference"] = executable(a.reference)
     bench = pathlib.Path(__file__).resolve().parent.parent / "bench"
     workloads = sorted(p.stem for p in bench.glob("*.py") if p.with_suffix(".fks").is_file())
     if not workloads:
@@ -76,7 +80,7 @@ def main():
             med = statistics.median(vals)
             results[name][k] = {"median_ms": med, "min_ms": min(vals), "max_ms": max(vals), "mad_ms": statistics.median(abs(x - med) for x in vals)}
         print(name, " ".join(f"{k}={v['median_ms']:.3f}ms" for k, v in results[name].items()))
-    evidence = {"toolchain": a.toolchain, "baseline_revision": a.baseline_revision, "candidate_revision": a.candidate_revision, "platform": platform.platform(), "python_version": subprocess.check_output([programs["python"], "--version"], text=True).strip(), "executables": {k: {"name": pathlib.Path(v).name, "sha256": digest(v)} for k, v in programs.items()}, "blocks": a.blocks, "seed": a.seed, "affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None, "fixtures": fixtures, "summary": results, "rows": rows}
+    evidence = {"toolchain": a.toolchain, "baseline_revision": a.baseline_revision, "candidate_revision": a.candidate_revision, "reference_revision": a.reference_revision, "platform": platform.platform(), "python_version": subprocess.check_output([programs["python"], "--version"], text=True).strip(), "executables": {k: {"name": pathlib.Path(v).name, "sha256": digest(v)} for k, v in programs.items()}, "blocks": a.blocks, "seed": a.seed, "affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None, "fixtures": fixtures, "summary": results, "rows": rows}
     a.output.parent.mkdir(parents=True, exist_ok=True)
     a.output.write_text(json.dumps(evidence, indent=2) + "\n")
 

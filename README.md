@@ -67,6 +67,8 @@ all output bytes checked): [VM performance checkpoint](bench/vm-qualification/RE
 All seven medians improved against pinned stock main, with six median wins
 against CPython 3.12.16. Collections is still slower than Python.
 
+A subsequent four-way, same-runner cohort is in [bold VM qualification](bench/vm-bold-qualification/README.md): all seven median wins over CPython 3.12.16; remaining regressions and distinct baselines documented.
+
 ## Embedding
 
 ```
