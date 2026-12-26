@@ -1,0 +1,75 @@
+-- Generic guarded strided stores, both loop bounds, mixed cells and aliases.
+task inclusive(xs, start, limit, stride, value) {
+    pilot mut k = start
+    while k <= limit {
+        xs[k] = value
+        k += stride
+    }
+    give back k
+}
+task exclusive(xs, start, limit, stride, value) {
+    pilot mut k = start
+    while k < limit {
+        xs[k] = value
+        k += stride
+    }
+    give back k
+}
+pilot xs = [nobody, 1, 2.5, "old", true, 6, 7, 8]
+pilot alias = xs
+say inclusive(xs, 0, 7, 2, false)
+say alias
+say exclusive(xs, 1, 8, 3, 9.125)
+say alias
+pilot ref = [42]
+say inclusive(xs, 2, 6, 2, ref)
+ref[0] = 77
+say alias
+say inclusive(xs, 7, 6, 1, "not reached")
+say alias
+-- Aliasing the iteration operand is not an invariant store.
+task indices(xs) {
+    pilot mut k = 0
+    while k < 4 {
+        xs[k] = k
+        k += 1
+    }
+    give back k
+}
+say indices(xs)
+say alias
+-- A non-invariant stride must remain ordinary bytecode.
+task doubles(xs) {
+    pilot mut k = 1
+    while k < 7 {
+        xs[k] = true
+        k += k
+    }
+    give back k
+}
+say doubles(xs)
+say alias
+-- An arbitrary IndexMut implementation must run every user call.
+shape Bag { cells }
+impl IndexMut for Bag {
+    task set_index(self, i, v) {
+        self.cells[i] = v + 1
+    }
+}
+pilot bag = Bag { cells: [0, 0, 0] }
+say exclusive(bag, 0, 3, 1, 5)
+say bag.cells
+--> 8
+--> [false, 1, false, "old", false, 6, false, 8]
+--> 10
+--> [false, 9.125, false, "old", 9.125, 6, false, 9.125]
+--> 8
+--> [false, 9.125, [77], "old", [77], 6, [77], 9.125]
+--> 7
+--> [false, 9.125, [77], "old", [77], 6, [77], 9.125]
+--> 4
+--> [0, 1, 2, 3, [77], 6, [77], 9.125]
+--> 8
+--> [0, true, true, 3, true, 6, [77], 9.125]
+--> 3
+--> [6, 6, 6]

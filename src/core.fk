@@ -6096,6 +6096,60 @@ task set_index_slow(a: int, b: int, c: int, depth: int) -> void {
     if vm_status == ST_RUN { set_index_op() }
 }
 
+-- Execute an admitted fill loop only if every store and index addition is
+-- provably valid. The receiver and all invariant operands are stable: the
+-- loop makes no calls, no allocations, and changes only existing cells and
+-- the local int index. There is no borrowed pointer across a GC safepoint.
+-- With a host step budget, execute the original bytecode instruction by
+-- instruction so limits and diagnostics remain exact.
+task try_list_fill(id: int, ix: int, k: int, val: int) -> bool {
+    if budget_steps != 0 or vm_status != ST_RUN or gc_wanted { give back false }
+    if k < 0 { give back false }
+    pilot header = code(pc - 3)
+    pilot add = code(pc)
+    pilot limit_src = (header >> 26) & (OPERAND_END - 1)
+    pilot stride_src = (add >> 26) & (OPERAND_END - 1)
+    pilot mut limit = limit_src - IMM_ZERO
+    if limit_src < IMM0 or limit_src >= LOCAL0 {
+        pilot mut q = limit_src
+        if limit_src >= LOCAL0 { q = fbase + limit_src - LOCAL0 }
+        if vs_t(q) != T_INT { give back false }
+        limit = vs_i(q)
+    }
+    if (header & 255) == F_CMP_JUMP + OP_LT - OP_EQ {
+        if limit <= 0 { give back false }
+        limit -= 1
+    }
+    if limit < k or limit >= ob_len(id) { give back false }
+    pilot mut stride = stride_src - IMM_ZERO
+    if stride_src < IMM0 or stride_src >= LOCAL0 {
+        pilot mut q = stride_src
+        if stride_src >= LOCAL0 { q = fbase + stride_src - LOCAL0 }
+        if vs_t(q) != T_INT { give back false }
+        stride = vs_i(q)
+    }
+    if stride <= 0 or limit > INT_MAX - stride { give back false }
+    pilot mut tag = T_INT
+    pilot mut payload = val - IMM_ZERO
+    if val < IMM0 or val >= LOCAL0 {
+        pilot mut q = val
+        if val >= LOCAL0 { q = fbase + val - LOCAL0 }
+        tag = vs_t(q)
+        if tag == T_UNDEF { give back false }
+        payload = vs_i(q)
+    }
+    pilot start = ob_start(id)
+    pilot mut pos = k
+    repeat while pos <= limit {
+        ar_t_set(start + pos, tag)
+        ar_i_set(start + pos, payload)
+        pos += stride
+    }
+    vs_i_set(ix, pos)
+    pc = code(pc - 2) >> 8
+    give back true
+}
+
 -- The VM: packed instructions here, plain ones in run_plain.
 task vm_loop() -> int {
     -- Snapshot immutable VM constants once; FREAK 0.16.1 cannot always fold
@@ -6106,6 +6160,7 @@ task vm_loop() -> int {
     pilot vm_f_first = F_FIRST
     pilot vm_f_get_field = F_GET_FIELD
     pilot vm_f_index_condition = F_INDEX_CONDITION
+    pilot vm_f_set_index_fill = F_SET_INDEX_FILL
     pilot vm_f_invoke = F_INVOKE
     pilot vm_f_jump = F_JUMP
     pilot vm_f_jump_if_false = F_JUMP_IF_FALSE
@@ -6481,7 +6536,10 @@ task vm_loop() -> int {
             }
             118 -> {
                 -- F_SET_INDEX: a[b] = c, where c is a source
-                pilot c = w >> 44
+                pilot c = (w >> 44) & 262143
+                if (w & vm_f_set_index_fill) != 0 and ta == vm_t_list and tb == vm_t_int {
+                    if try_list_fill(xa, qb, xb, c) { continue }
+                }
                 pilot mut hit = false
                 if c == 0 and a == 0 and b == 0 {
                     -- A value already on the stack means all three operands
@@ -6780,7 +6838,7 @@ task make_closure() -> void {
 --   bits 8-25   operand a
 --   bits 26-43  operand b
 --   bits 44-61  the destination c (or a third operand)
---   bit 62      F_INDEX condition flag (with a following false jump)
+--   bit 62      F_INDEX condition flag, or F_SET_INDEX fill-loop flag
 -- An operand is 0 for the stack top (popped, or pushed as a destination),
 -- 1 .. CONST0-1 for a global, CONST0 .. STACK0-1 for a constant,
 -- IMM0 .. LOCAL0-1 for a small int (IMM_ZERO is 0) and LOCAL0 + slot for a
@@ -6807,6 +6865,9 @@ fixed pilot F_INDEX = 117
 -- condition: the following F_JUMP_IF_FALSE remains the slow path.
 fixed pilot F_INDEX_CONDITION = 4611686018427387904
 fixed pilot F_SET_INDEX = 118
+-- Bit 62 on F_SET_INDEX marks an admitted strided fill loop. Its ordinary
+-- instructions remain in place for budgeted runs and all guard failures.
+fixed pilot F_SET_INDEX_FILL = 4611686018427387904
 fixed pilot F_GET_FIELD = 119
 fixed pilot F_SET_FIELD = 120
 fixed pilot F_PUSH = 121
@@ -6852,6 +6913,7 @@ pilot mut fz_pat: List<int> = []
 -- jump operands to fill in once every instruction has its new address
 pilot mut fz_fix: List<int> = []
 pilot mut fz_to: List<int> = []
+pilot mut fz_fill_sites: List<int> = []
 
 -- how many ints the plain instruction at `at` takes
 task fz_size(at: int) -> int {
@@ -6968,6 +7030,38 @@ task fz_with_dest(op: int, a: int, b: int, at: int, next: int) -> int {
     give back next + 2
 }
 
+-- A fill loop is six packed words: index <[=] limit, false exit, a
+-- list store with named operands, index + step to the same slot, its
+-- ordinary slow MOVE follower, and a back-edge to the test. The loop
+-- variable must be local and may not also name any invariant operand.
+-- This is a bytecode shape proof, independent of source names or data.
+task fz_mark_fill(at: int, from: int) -> void {
+    if at < from + 2 or at + 3 >= cd.length() { give back }
+    pilot store = cd[at]
+    pilot header = cd[at - 2]
+    pilot back = cd[at + 3]
+    pilot add = cd[at + 1]
+    pilot slow_move = cd[at + 2]
+    pilot leave = cd[at - 1]
+    pilot h = header & 255
+    if h != F_CMP_JUMP + OP_LT - OP_EQ and h != F_CMP_JUMP + OP_LE - OP_EQ { give back }
+    if (header >> 44) != 0 { give back }
+    if (leave & 255) != F_JUMP_IF_FALSE or (leave >> 8) <= at + 3 or (leave >> 8) > cd.length() { give back }
+    if (back & 255) != F_JUMP or (back >> 8) != at - 2 { give back }
+    if (store & 255) != F_SET_INDEX { give back }
+    pilot index = (store >> 26) & (OPERAND_END - 1)
+    pilot receiver = (store >> 8) & (OPERAND_END - 1)
+    pilot value = store >> 44
+    pilot limit = (header >> 26) & (OPERAND_END - 1)
+    pilot stride = (add >> 26) & (OPERAND_END - 1)
+    if index < LOCAL0 or receiver == 0 or value == 0 or limit == 0 or stride == 0 { give back }
+    if receiver == index or value == index or limit == index or stride == index { give back }
+    if ((header >> 8) & (OPERAND_END - 1)) != index { give back }
+    if (add & 255) != F_ADD or ((add >> 8) & (OPERAND_END - 1)) != index or (add >> 44) != index { give back }
+    if slow_move != (F_MOVE | (index << 44)) { give back }
+    cd[at] = store | F_SET_INDEX_FILL
+}
+
 -- Fuses the plain code from `from` to the end of cd. Tasks compiled in it are
 -- the protos from first_proto on.
 task fuse_unit(from: int, first_proto: int) -> void {
@@ -6982,6 +7076,7 @@ task fuse_unit(from: int, first_proto: int) -> void {
     fz_pat.clear()
     fz_fix.clear()
     fz_to.clear()
+    fz_fill_sites.clear()
     pilot mut k = n - 1
     repeat while k >= 0 {
         fz_code[k] = cd.pop()
@@ -7021,6 +7116,7 @@ task fuse_unit(from: int, first_proto: int) -> void {
     for each p in first_proto..pr_entry.length() {
         if pr_entry[p] >= from { pr_entry[p] = fz_map[pr_entry[p] - from] }
     }
+    for each q in fz_fill_sites { fz_mark_fill(q, from) }
     code_sync()
     -- no frame can push more than the unit has code for
     if n > stack_need { stack_need = n }
@@ -7150,6 +7246,7 @@ task fuse_one(at: int) -> int {
         pilot i = fz_take()
         pilot o = fz_take()
         fz_flush(0)
+        if o != 0 and i >= LOCAL0 and v != 0 { fz_fill_sites.push(cd.length()) }
         fz_abc(F_SET_INDEX, o, i, v, at)
         give back next
     }
