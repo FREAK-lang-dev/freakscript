@@ -1,0 +1,47 @@
+-- Variable invariant operands, mixed signs, positive non-unit stride, and
+-- inclusive vs exclusive termination. Every loop still evaluates arithmetic.
+pilot mut i = -10
+pilot mut sum = 7
+pilot stop = 31
+pilot divisor = 7
+pilot stride = 3
+while i < stop {
+    sum += i % divisor
+    i += stride
+}
+say sum
+say i
+pilot mut j = 1
+pilot mut other = 100
+while j <= 17 {
+    other -= j * 2
+    j += 4
+}
+say other
+say j
+-- Negative divisor and changed bound/step must go through original code.
+pilot mut k = 1
+pilot mut total = 0
+while k < 10 {
+    total += k % (0 - 3)
+    k += 2
+}
+say total
+say k
+-- An operand alias must not become an invariant.
+pilot mut x = 1
+pilot mut a = 0
+while x < 8 {
+    a += x + a
+    x += 2
+}
+say a
+say x
+--> 28
+--> 32
+--> 10
+--> 21
+--> 4
+--> 11
+--> 37
+--> 9

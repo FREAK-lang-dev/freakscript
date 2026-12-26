@@ -6150,6 +6150,133 @@ task try_list_fill(id: int, ix: int, k: int, val: int) -> bool {
     give back true
 }
 
+-- A conservative integer reduction superinstruction. The producer recognises
+-- the complete original bytecode loop (comparison, reduction expression,
+-- update, positive step, backwards jump). It changes only the back-edge
+-- opcode and leaves every original instruction available for exact fallback.
+-- No calls, allocation, externally visible stores, or other consumers can
+-- occur in the admitted body. The accumulator and induction cells must be
+-- distinct and the bound, argument, and step must be invariant.
+task scalar_direct_operand(x: int) -> bool { give back x > 0 and x < OPERAND_END }
+task scalar_writable_operand(x: int) -> bool { give back (x > 0 and x < CONST0) or (x >= LOCAL0 and x < OPERAND_END) }
+task packed_a(w: int) -> int { give back (w >> 8) & 262143 }
+task packed_b(w: int) -> int { give back (w >> 26) & 262143 }
+task packed_c(w: int) -> int { give back (w >> 44) & 262143 }
+task reduction_shape(target: int, back: int) -> bool {
+    if back - target != 8 { give back false }
+    pilot condition = cd[target]
+    pilot compare = condition & 255
+    if compare != F_CMP_JUMP + 2 and compare != F_CMP_JUMP + 3 { give back false }
+    pilot ind = packed_a(condition)
+    pilot bound = packed_b(condition)
+    if packed_c(condition) != 0 or not scalar_writable_operand(ind) or not scalar_direct_operand(bound) { give back false }
+    pilot exit = cd[target + 1]
+    if exit & 255 != F_JUMP_IF_FALSE or exit >> 8 != back + 1 { give back false }
+    pilot push = cd[target + 2]
+    pilot acc = packed_a(push)
+    if push & 255 != F_PUSH or packed_b(push) != 0 or packed_c(push) != 0 or not scalar_writable_operand(acc) or acc == ind { give back false }
+    pilot value = cd[target + 3]
+    pilot op = value & 255
+    pilot other = packed_b(value)
+    if op < F_ADD or op > F_MOD or packed_a(value) != ind or packed_c(value) != 0 or not scalar_direct_operand(other) { give back false }
+    pilot reduce = cd[target + 4]
+    if (reduce & 255 != F_ADD and reduce & 255 != F_SUB) or packed_a(reduce) != 0 or packed_b(reduce) != 0 or packed_c(reduce) != acc { give back false }
+    pilot store = cd[target + 5]
+    if store & 255 != F_MOVE or packed_a(store) != 0 or packed_b(store) != 0 or packed_c(store) != acc { give back false }
+    pilot step = cd[target + 6]
+    pilot stride = packed_b(step)
+    if step & 255 != F_ADD or packed_a(step) != ind or packed_c(step) != ind or not scalar_direct_operand(stride) { give back false }
+    store = cd[target + 7]
+    if store & 255 != F_MOVE or packed_a(store) != 0 or packed_b(store) != 0 or packed_c(store) != ind { give back false }
+    if bound == acc or bound == ind or other == acc or other == ind or stride == acc or stride == ind { give back false }
+    give back true
+}
+
+-- Resolve the admitted direct integer operands. Immediate values never name
+-- a slot; the producer has already excluded stack operands and invalid writes.
+task reduction_address(x: int) -> int {
+    if x >= LOCAL0 { give back fbase + x - LOCAL0 }
+    give back x
+}
+task reduction_is_int(x: int) -> bool {
+    if x >= IMM0 and x < LOCAL0 { give back true }
+    give back vs_t(reduction_address(x)) == T_INT
+}
+task reduction_int(x: int) -> int {
+    if x >= IMM0 and x < LOCAL0 { give back x - IMM_ZERO }
+    give back vs_i(reduction_address(x))
+}
+
+-- Entry is the backwards jump after the first ordinary iteration. All prior
+-- completed iterations are committed on a side exit. The failed iteration
+-- has executed no observable VM writes, so the original condition/body runs
+-- with its original diagnostics, source mapping, and evaluation order.
+task scalar_reduction(target: int) -> void {
+    if budget_steps != 0 or gc_wanted { give back }
+    pilot compare = code(target)
+    pilot ind = packed_a(compare)
+    pilot bound = packed_b(compare)
+    pilot acc = packed_a(code(target + 2))
+    pilot expression = code(target + 3)
+    pilot other = packed_b(expression)
+    pilot stride = packed_b(code(target + 6))
+    if not reduction_is_int(ind) or not reduction_is_int(bound) or not reduction_is_int(acc) or not reduction_is_int(other) or not reduction_is_int(stride) { give back }
+    pilot i_slot = reduction_address(ind)
+    pilot a_slot = reduction_address(acc)
+    -- Mixed global/local operand encodings can't normally alias, but the
+    -- concrete slots are authoritative, so refuse that case as well.
+    if i_slot == a_slot { give back }
+    if (bound < IMM0 or bound >= LOCAL0) and (reduction_address(bound) == i_slot or reduction_address(bound) == a_slot) { give back }
+    if (other < IMM0 or other >= LOCAL0) and (reduction_address(other) == i_slot or reduction_address(other) == a_slot) { give back }
+    if (stride < IMM0 or stride >= LOCAL0) and (reduction_address(stride) == i_slot or reduction_address(stride) == a_slot) { give back }
+    pilot mut index = vs_i(i_slot)
+    pilot mut sum = vs_i(a_slot)
+    pilot end = reduction_int(bound)
+    pilot rhs = reduction_int(other)
+    pilot step = reduction_int(stride)
+    if step <= 0 { give back }
+    pilot inclusive = compare & 255 == F_CMP_JUMP + 3
+    pilot op = expression & 255
+    pilot subtract = code(target + 4) & 255 == F_SUB
+    pilot lo = INT_MIN
+    pilot hi = INT_MAX
+    -- Same checked fast arithmetic as ordinary fused instructions. Unsupported
+    -- or overflowing cases side-exit before the original iteration starts.
+    repeat while index < end or (inclusive and index == end) {
+        pilot mut value = 0
+        when op {
+            100 -> {
+                if not ((rhs >= 0 and index <= hi - rhs) or (rhs < 0 and index >= lo - rhs)) { break }
+                value = index + rhs
+            }
+            101 -> {
+                if not ((rhs >= 0 and index >= lo + rhs) or (rhs < 0 and index <= hi + rhs)) { break }
+                value = index - rhs
+            }
+            102 -> {
+                if index >= 2147483648 or index <= 0 - 2147483648 or rhs >= 2147483648 or rhs <= 0 - 2147483648 { break }
+                value = index * rhs
+            }
+            103 -> { if rhs <= 0 { break }; value = index / rhs }
+            104 -> { if rhs <= 0 { break }; value = index % rhs }
+            _ -> { break }
+        }
+        if index > hi - step { break }
+        if subtract {
+            if not ((value >= 0 and sum >= lo + value) or (value < 0 and sum <= hi + value)) { break }
+            sum -= value
+        } else {
+            if not ((value >= 0 and sum <= hi - value) or (value < 0 and sum >= lo - value)) { break }
+            sum += value
+        }
+        index += step
+    }
+    vs_i_set(i_slot, index)
+    vs_i_set(a_slot, sum)
+    if index > end or (not inclusive and index == end) { pc = code(target + 1) >> 8 }
+    -- At an arithmetic guard miss, pc still names the unchanged loop header.
+}
+
 -- The VM: packed instructions here, plain ones in run_plain.
 task vm_loop() -> int {
     -- Snapshot immutable VM constants once; FREAK 0.16.1 cannot always fold
@@ -6209,6 +6336,11 @@ task vm_loop() -> int {
         pilot op = w & 255
         if op >= vm_f_jump {
             -- one operand, from bit 8
+            if op == F_REDUCTION_BACKEDGE {
+                pc = w >> 8
+                scalar_reduction(pc)
+                continue
+            }
             if op == vm_f_jump {
                 pc = w >> 8
                 continue
@@ -6887,6 +7019,9 @@ fixed pilot F_INVOKE = 134
 -- F_POPN n: drops n values; F_NEW: see fuse_new
 fixed pilot F_POPN = 135
 fixed pilot F_NEW = 136
+-- Backwards edge of a producer-qualified scalar reduction; target encoding
+-- is identical to F_JUMP, so its original bytecode always remains available.
+fixed pilot F_REDUCTION_BACKEDGE = 137
 -- a is the iterable, b the hidden position; a F_JUMP_IF_FALSE follows
 fixed pilot F_ITER = 129
 
@@ -7108,13 +7243,24 @@ task fuse_unit(from: int, first_proto: int) -> void {
     fz_flush(0)
     fz_map[n] = cd.length()
 
+    pilot backedges: List<int> = []
     for each f in 0..fz_fix.length() {
         pilot q = fz_fix[f]
         pilot to = fz_map[fz_to[f]]
+        -- Distinguish an actual packed jump opcode from a plain target
+        -- operand before the fixup writes a numeric address into it.
+        if cd[q] == F_JUMP and to >= from and to < q { backedges.push(q) }
         if cd[q] >= F_FIRST { cd[q] = cd[q] | (to << 8) } else { cd[q] = to }
     }
     for each p in first_proto..pr_entry.length() {
         if pr_entry[p] >= from { pr_entry[p] = fz_map[pr_entry[p] - from] }
+    }
+    -- Only examine jump words recorded by the producer. Every admitted
+    -- region retains its original condition and arithmetic body.
+    for each f in 0..backedges.length() {
+        pilot q = backedges[f]
+        pilot w = cd[q]
+        if reduction_shape(w >> 8, q) { cd[q] = F_REDUCTION_BACKEDGE | ((w >> 8) << 8) }
     }
     for each q in fz_fill_sites { fz_mark_fill(q, from) }
     code_sync()
