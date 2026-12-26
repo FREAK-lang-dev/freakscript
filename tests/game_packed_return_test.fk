@@ -1,0 +1,77 @@
+use self::core::{fks_reset, fks_enable_gfx, fks_load, fks_run, fks_resume, fks_host_task, fks_host_modules, fks_return_pixel_buffer, fks_return_nobody, fks_return_word, fks_arg_indexed_rgba, fks_result_type, fks_set_budget, fks_heap_cells, fks_collect, fks_status, fks_error}
+use std::test::{test_assert}
+
+task paused(source: word) -> bool {
+    fks_reset()
+    fks_enable_gfx()
+    fks_host_task("gfx","asset",0)
+    fks_host_task("gfx","present",2)
+    if not fks_load("asset.fks",source) { give back false }
+    give back fks_run()==1
+}
+
+task main() {
+    pilot bytes = ByteBuffer::new()
+    bytes.write_byte(1)
+    bytes.write_byte(0)
+    test_assert("not paused refuses", not fks_return_pixel_buffer(bytes))
+    test_assert("asset host request", paused("pilot p = gfx::asset()\nassert(type_of(p)==\"PixelBuffer\" and p.length()==2)\ngfx::present(p,[0,16711680])"))
+    fks_collect()
+    pilot before = fks_heap_cells()
+    test_assert("return packed bytes", fks_return_pixel_buffer(bytes) and fks_status()==1 and fks_heap_cells()==before+1)
+    fks_collect()
+    bytes.clear()
+    bytes.write_byte(255)
+    test_assert("caller changed buffer independently", bytes.byte_at(0)==255 and bytes.length()==1)
+    test_assert("result survives GC and source change", fks_resume()==1)
+    pilot rgba = ByteBuffer::new()
+    test_assert("exact asset presentation", fks_arg_indexed_rgba(0,1,2,1,1,rgba) and rgba.length()==8 and rgba.byte_at(0)==255 and rgba.byte_at(4)==0)
+    fks_return_nobody()
+    test_assert("resume completes", fks_resume()==0)
+    test_assert("not paused after return", not fks_return_pixel_buffer(bytes))
+    bytes.clear()
+    test_assert("empty paused", paused("pilot p = gfx::asset()\nassert(type_of(p)==\"PixelBuffer\" and p.length()==0)"))
+    test_assert("empty packed return", fks_return_pixel_buffer(bytes) and fks_resume()==0)
+
+    bytes.write_byte(256)
+    test_assert("bad host ByteBuffer paused", paused("assert(gfx::asset()==nobody)"))
+    test_assert("error buffer refuses safely", not fks_return_pixel_buffer(bytes) and fks_status()==1 and fks_error().contains("error") and fks_resume()==0)
+    bytes.clear_status()
+    bytes.clear()
+
+    repeat 1048577 times { bytes.write_byte(0) }
+    test_assert("oversize paused", paused("assert(gfx::asset()==nobody)"))
+    test_assert("oversize refusal", not fks_return_pixel_buffer(bytes) and fks_status()==1 and fks_error().contains("invalid length") and fks_resume()==0)
+    bytes.clear()
+    repeat 1024 times { bytes.write_byte(7) }
+    fks_reset()
+    fks_enable_gfx()
+    fks_host_task("gfx","asset",0)
+    fks_set_budget(100,0,0)
+    test_assert("budget paused", fks_load("budget.fks","assert(gfx::asset()==nobody)") and fks_run()==1)
+    pilot small = fks_heap_cells()
+    test_assert("return charges work budget", not fks_return_pixel_buffer(bytes) and fks_error().contains("Out of steps") and fks_heap_cells()==small and fks_resume()==0)
+
+    fks_reset()
+    fks_enable_gfx()
+    fks_host_task("gfx","asset",0)
+    test_assert("mem budget paused", fks_load("memory.fks","assert(gfx::asset()==nobody)") and fks_run()==1)
+    fks_collect()
+    fks_set_budget(0,fks_heap_cells()+1,0)
+    test_assert("return charges cell budget", not fks_return_pixel_buffer(bytes) and fks_error().contains("Out of memory") and fks_resume()==0)
+
+    fks_reset()
+    fks_host_task("gfx","asset",0)
+    test_assert("not opted in pauses", fks_load("sealed.fks","assert(gfx::asset()==nobody)") and fks_run()==1)
+    test_assert("explicit gfx opt in required", not fks_return_pixel_buffer(bytes) and fks_error().contains("enable_gfx") and fks_resume()==0)
+
+    fks_reset()
+    fks_enable_gfx()
+    fks_host_modules(true)
+    test_assert("module request paused", fks_load("module.fks","use self::extra\nassert(extra::answer()==42)") and fks_run()==1)
+    test_assert("module response cannot be packed", not fks_return_pixel_buffer(bytes) and fks_status()==1)
+    fks_return_word("task answer() => 42")
+    test_assert("module loads after correct response", fks_resume()==0)
+    bytes.release()
+    rgba.release()
+}

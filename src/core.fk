@@ -9763,6 +9763,61 @@ task fks_arg_indexed_rgba(indexed_arg: int, palette_arg: int, width: int, height
     give back true
 }
 
+-- Copy host-owned bytes into a VM-owned packed leaf. This is a return
+-- operation for normal suspended host tasks, not module/source requests.
+-- Refusals publish no packed value, do not alias the caller's ByteBuffer,
+-- and preserve the paused task unless an existing VM GC error occurs.
+task fks_return_pixel_buffer(bytes: ByteBuffer) -> bool {
+    if vm_status != FKS_HOST or hc_kind != 0 {
+        api_error = "fks_return_pixel_buffer requires a paused host task"
+        give back false
+    }
+    ret_nobody()
+    if ns_of("gfx") < 0 or mt_find(OWN_BUILTIN + T_PIXELS, name_id("fill")) < 0 {
+        api_error = "fks_return_pixel_buffer requires fks_enable_gfx"
+        give back false
+    }
+    if bytes.status() != 0 {
+        api_error = "fks_return_pixel_buffer: ByteBuffer has an error"
+        give back false
+    }
+    pilot n = bytes.length()
+    if n < 0 or n > FRAME_MAX_PIXELS {
+        api_error = "fks_return_pixel_buffer: invalid length"
+        give back false
+    }
+    pilot cap = (n + PIXELS_CELL_BYTES - 1) / PIXELS_CELL_BYTES
+    if budget_steps > 0 and steps_left < n {
+        api_error = "Out of steps: pixel asset exceeds the host's remaining budget."
+        give back false
+    }
+    if budget_cells > 0 and ar_len + cap > budget_cells {
+        gc_collect()
+        if vm_status == FKS_CURSED {
+            set_error_from_vm()
+            give back false
+        }
+        if ar_len + cap > budget_cells {
+            api_error = "Out of memory: pixel asset would exceed the host's cell budget."
+            give back false
+        }
+    }
+    if budget_steps > 0 { steps_left -= n }
+    pilot id = ob_new(T_PIXELS, cap)
+    ob_len_set(id, n)
+    pilot ptr = pixels_pointer(id)
+    for each k in 0..n {
+        pilot value = bytes.byte_at(k)
+        if value < 0 or value >= FRAME_PALETTE_MAX or bytes.status() != 0 {
+            api_error = "fks_return_pixel_buffer: invalid ByteBuffer read"
+            give back false
+        }
+        ffi::write_u8(ptr + k, value)
+    }
+    ret_v(T_PIXELS, id, 0.0)
+    give back true
+}
+
 task fks_return_int(n: int) -> void { ret_int(n) }
 task fks_return_num(n: num) -> void { ret_num(n) }
 task fks_return_word(w: word) -> void { ret_word(w) }
