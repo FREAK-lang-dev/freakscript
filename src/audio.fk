@@ -1,0 +1,243 @@
+-- Experimental portable game mixer. Pure FREAK; devices consume PCM blocks.
+-- The output format is fixed to 48 kHz, stereo, little-endian signed PCM16.
+-- Input WAV accepts PCM16 mono or stereo at 44.1/48 kHz, with checked chunks.
+fixed pilot AUDIO_RATE = 48000
+fixed pilot AUDIO_CHANNELS = 2
+fixed pilot AUDIO_SAMPLE_BYTES = 2
+fixed pilot AUDIO_FRAME_BYTES = AUDIO_CHANNELS * AUDIO_SAMPLE_BYTES
+fixed pilot AUDIO_MAX_VOICES = 4
+fixed pilot AUDIO_MAX_CLIPS = 16
+-- Bound file ingestion and retained PCM independently.
+fixed pilot AUDIO_MAX_WAV_BYTES = 16777216
+fixed pilot AUDIO_MAX_PCM_BYTES = 33554432
+fixed pilot AUDIO_MAX_BLOCK_FRAMES = 4096
+fixed pilot AUDIO_GAIN_SCALE = 1000
+fixed pilot AUDIO_MAX_CHUNKS = 1024
+fixed pilot AUDIO_HANDLE_MAX = 9223372036854775807
+
+pilot mut audio_pcm = ByteBuffer::new()
+pilot mut audio_offsets: List<int> = []
+pilot mut audio_frames: List<int> = []
+pilot mut audio_rates: List<int> = []
+pilot mut audio_channels: List<int> = []
+pilot mut audio_voice_handles: List<int> = []
+pilot mut audio_voice_clips: List<int> = []
+pilot mut audio_voice_pos: List<int> = []
+pilot mut audio_voice_gains: List<int> = []
+pilot mut audio_voice_loops: List<bool> = []
+-- Never reuse a playback handle, even across mixer resets.
+pilot mut audio_next_handle = 1
+
+task audio_reset() -> void {
+    audio_pcm.clear_status()
+    audio_pcm.clear()
+    audio_offsets.clear()
+    audio_frames.clear()
+    audio_rates.clear()
+    audio_channels.clear()
+    audio_voice_handles.clear()
+    audio_voice_clips.clear()
+    audio_voice_pos.clear()
+    audio_voice_gains.clear()
+    audio_voice_loops.clear()
+    repeat AUDIO_MAX_VOICES times {
+        audio_voice_handles.push(0)
+        audio_voice_clips.push(0)
+        audio_voice_pos.push(0)
+        audio_voice_gains.push(0)
+        audio_voice_loops.push(false)
+    }
+}
+
+task audio_sample_rate() -> int { give back AUDIO_RATE }
+task audio_frame_bytes() -> int { give back AUDIO_FRAME_BYTES }
+task audio_wav_limit() -> int { give back AUDIO_MAX_WAV_BYTES }
+
+task audio_u16(b: ByteBuffer, p: int) -> int {
+    give back b.byte_at(p) | (b.byte_at(p + 1) << 8)
+}
+task audio_u32(b: ByteBuffer, p: int) -> int {
+    give back audio_u16(b, p) | (audio_u16(b, p + 2) << 16)
+}
+task audio_tag(b: ByteBuffer, p: int, tag: word) -> bool {
+    for each k in 0..4 {
+        if b.byte_at(p + k) != tag.byte_at(k) { give back false }
+    }
+    give back true
+}
+
+-- Return a positive clip id; zero means malformed/refused. Don't publish
+-- metadata until the entire source has been validated and copied.
+task audio_load_wav(wav: ByteBuffer) -> int {
+    pilot n = wav.length()
+    if wav.status() != 0 or n < 12 or n > AUDIO_MAX_WAV_BYTES { give back 0 }
+    if audio_offsets.length() >= AUDIO_MAX_CLIPS { give back 0 }
+    if not audio_tag(wav, 0, "RIFF") or not audio_tag(wav, 8, "WAVE") { give back 0 }
+    if audio_u32(wav, 4) != n - 8 { give back 0 }
+    pilot mut p = 12
+    pilot mut chunks = 0
+    pilot mut fmt = false
+    pilot mut data = false
+    pilot mut channels = 0
+    pilot mut rate = 0
+    pilot mut start = 0
+    pilot mut bytes = 0
+    repeat while p < n {
+        chunks += 1
+        if chunks > AUDIO_MAX_CHUNKS or n - p < 8 { give back 0 }
+        pilot size = audio_u32(wav, p + 4)
+        pilot body = p + 8
+        if size > n - body { give back 0 }
+        if size % 2 != 0 and size == n - body { give back 0 }
+        if audio_tag(wav, p, "fmt ") {
+            if fmt or (size != 16 and size != 18) { give back 0 }
+            if size == 18 and audio_u16(wav, body + 16) != 0 { give back 0 }
+            fmt = true
+            channels = audio_u16(wav, body + 2)
+            rate = audio_u32(wav, body + 4)
+            if audio_u16(wav, body) != 1 or audio_u16(wav, body + 14) != 16 { give back 0 }
+            if channels != 1 and channels != 2 { give back 0 }
+            if rate != 44100 and rate != AUDIO_RATE { give back 0 }
+            if audio_u16(wav, body + 12) != channels * AUDIO_SAMPLE_BYTES { give back 0 }
+            if audio_u32(wav, body + 8) != rate * channels * AUDIO_SAMPLE_BYTES { give back 0 }
+        } else if audio_tag(wav, p, "data") {
+            if data or not fmt { give back 0 }
+            data = true
+            start = body
+            bytes = size
+        }
+        p = body + size + size % 2
+    }
+    if not fmt or not data or bytes == 0 { give back 0 }
+    pilot align = channels * AUDIO_SAMPLE_BYTES
+    if bytes % align != 0 or bytes > AUDIO_MAX_PCM_BYTES - audio_pcm.length() { give back 0 }
+    pilot offset = audio_pcm.length()
+    audio_pcm.reserve(offset + bytes)
+    if audio_pcm.status() != 0 { audio_pcm.clear_status()
+        give back 0 }
+    for each k in 0..bytes { audio_pcm.write_byte(wav.byte_at(start + k)) }
+    if audio_pcm.status() != 0 or audio_pcm.length() != offset + bytes {
+        audio_pcm.clear_status()
+        audio_pcm.truncate(offset)
+        give back 0
+    }
+    audio_offsets.push(offset)
+    audio_frames.push(bytes / align)
+    audio_rates.push(rate)
+    audio_channels.push(channels)
+    give back audio_offsets.length()
+}
+
+task audio_play(clip: int, gain: int, looping: bool) -> int {
+    if clip <= 0 or clip > audio_offsets.length() or gain < 0 or gain > AUDIO_GAIN_SCALE { give back 0 }
+    if audio_next_handle == AUDIO_HANDLE_MAX { give back 0 }
+    for each i in 0..audio_voice_handles.length() {
+        if audio_voice_handles[i] == 0 {
+            pilot handle = audio_next_handle
+            audio_next_handle += 1
+            audio_voice_handles[i] = handle
+            audio_voice_clips[i] = clip - 1
+            audio_voice_pos[i] = 0
+            audio_voice_gains[i] = gain
+            audio_voice_loops[i] = looping
+            give back handle
+        }
+    }
+    give back 0
+}
+task audio_play_volume(clip: int, volume: num, looping: bool) -> int {
+    if not (volume >= 0.0 and volume <= 1.0) { give back 0 }
+    give back audio_play(clip, (volume * AUDIO_GAIN_SCALE.to_num()).to_int(), looping)
+}
+task audio_playing(handle: int) -> bool {
+    if handle <= 0 { give back false }
+    for each i in 0..audio_voice_handles.length() {
+        if audio_voice_handles[i] == handle { give back true }
+    }
+    give back false
+}
+task audio_stop(handle: int) -> bool {
+    if handle <= 0 { give back false }
+    for each i in 0..audio_voice_handles.length() {
+        if audio_voice_handles[i] == handle {
+            audio_voice_handles[i] = 0
+            give back true
+        }
+    }
+    give back false
+}
+task audio_active() -> bool {
+    for each i in 0..audio_voice_handles.length() {
+        if audio_voice_handles[i] != 0 { give back true }
+    }
+    give back false
+}
+task audio_stop_all() -> void {
+    for each i in 0..audio_voice_handles.length() { audio_voice_handles[i] = 0 }
+}
+
+task audio_s16(clip: int, frame: int, channel: int) -> int {
+    pilot ch = audio_channels[clip]
+    pilot mut c = channel
+    if ch == 1 { c = 0 }
+    pilot raw = audio_u16(audio_pcm, audio_offsets[clip] + (frame * ch + c) * AUDIO_SAMPLE_BYTES)
+    if raw >= 32768 { give back raw - 65536 }
+    give back raw
+}
+task audio_interpolate(clip: int, frame: int, next: int, fraction: int, channel: int) -> int {
+    pilot a = audio_s16(clip, frame, channel)
+    if fraction == 0 or next == frame { give back a }
+    pilot b = audio_s16(clip, next, channel)
+    give back a + ((b - a) * fraction) / AUDIO_RATE
+}
+task audio_emit(out: ByteBuffer, value: int) -> void {
+    pilot mut v = value
+    if v < -32768 { v = -32768 }
+    if v > 32767 { v = 32767 }
+    out.write_byte(v & 255)
+    out.write_byte((v >> 8) & 255)
+}
+-- Render bounded frames into the caller's reusable buffer. No device I/O.
+-- Voices mix before clipping. Resampling uses an integer phase accumulator.
+task audio_mix(frames: int, out: ByteBuffer) -> bool {
+    out.clear_status()
+    out.clear()
+    if frames < 0 or frames > AUDIO_MAX_BLOCK_FRAMES { give back false }
+    out.reserve(frames * AUDIO_FRAME_BYTES)
+    if out.status() != 0 { give back false }
+    repeat frames times {
+        pilot mut left = 0
+        pilot mut right = 0
+        for each i in 0..audio_voice_handles.length() {
+            if audio_voice_handles[i] != 0 {
+                pilot clip = audio_voice_clips[i]
+                pilot pos = audio_voice_pos[i]
+                pilot frame = pos / AUDIO_RATE
+                pilot fraction = pos % AUDIO_RATE
+                pilot mut next = frame + 1
+                if next >= audio_frames[clip] {
+                    next = frame
+                    if audio_voice_loops[i] { next = 0 }
+                }
+                pilot gain = audio_voice_gains[i]
+                left += audio_interpolate(clip, frame, next, fraction, 0) * gain / AUDIO_GAIN_SCALE
+                right += audio_interpolate(clip, frame, next, fraction, 1) * gain / AUDIO_GAIN_SCALE
+                pilot next_pos = pos + audio_rates[clip]
+                pilot end = audio_frames[clip] * AUDIO_RATE
+                if next_pos >= end {
+                    if audio_voice_loops[i] { audio_voice_pos[i] = next_pos % end }
+                    else { audio_voice_handles[i] = 0 }
+                } else { audio_voice_pos[i] = next_pos }
+            }
+        }
+        audio_emit(out, left)
+        audio_emit(out, right)
+    }
+    if out.status() != 0 or out.length() != frames * AUDIO_FRAME_BYTES {
+        out.clear_status()
+        out.clear()
+        audio_stop_all()
+        give back false
+    }
+    give back true
+}

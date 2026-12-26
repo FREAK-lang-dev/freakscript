@@ -10,6 +10,7 @@ license_file = "LICENSE"
 lex = "src/lex.fk"
 core = "src/core.fk"
 game = "src/game.fk"
+audio = "src/audio.fk"
 
 [exports]
 lex_source = "lex::lex_source"
@@ -83,3 +84,4 @@ api = "tests/api_test.fk"
 game_pixels = "tests/game_pixels_test.fk"
 game_host = "tests/game_host_test.fk"
 game_blit = "tests/game_blit_test.fk"
+audio = "tests/audio_test.fk"
