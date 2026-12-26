@@ -32,5 +32,8 @@ task main() {
     test_assert("large delta clamped", game_step(100000, out) == 0 and out.byte_at(2) == 250)
     test_assert("filesystem sealed", game_load("bad.fks", "task frame(w,h,dt) \{ say fs::read(\"missing\") give back false \}", 1, 1, 1))
     test_assert("fs refused", game_step(16, out) == 2 and game_error().contains("did not grant fs"))
+    pilot large = "pilot mut kept = []\ntask frame(w,h,dt) \{ repeat 400000 times \{ kept.push(0) \} gfx::present([0], [0]) give back true \}"
+    test_assert("oversized game loads before frame", game_load("large.fks", large, 1, 1, 1))
+    test_assert("oversized live game state refused", game_step(16, out) == 2 and out.length() == 0)
     out.release()
 }

@@ -83,7 +83,7 @@ Malformed calls clear the destination and return false. A caller supplies
 a live ByteBuffer and retains ownership; only read it after success.
 
 The host caps the output at 1,048,576 pixels (4 MiB), scale at 8, and each
-frame at 2 million VM instructions, 500,000 live cells, call depth 128 and
+frame at 2 million VM instructions, 500,000 cells of compacted live arena at collection and successful frame/load boundaries, call depth 128 and
 4,096 host calls. The timestep is clamped to 0–250 ms to avoid giant physics
 steps after stalls. These are engineering limits, not a secure sandbox:
 native calls, notably sleep, are not preempted by instruction budgets.

@@ -1,6 +1,6 @@
 -- Optional single-VM game host. No platform graphics or audio dependency.
 -- Only this module owns the script VM while a game is loaded.
-use self::core::{fks_reset, fks_load, fks_run, fks_call, fks_resume, fks_push_int, fks_host_task, fks_host_modules, fks_grant, fks_set_budget, fks_error, fks_host_name, fks_arg_count, fks_arg_type, fks_arg_word, fks_arg_indexed_rgba, fks_frame_dimensions_ok, fks_return_nobody, fks_return_bool, fks_result_type, fks_result_bool}
+use self::core::{fks_reset, fks_load, fks_run, fks_call, fks_resume, fks_push_int, fks_host_task, fks_host_modules, fks_grant, fks_set_budget, fks_error, fks_host_name, fks_arg_count, fks_arg_type, fks_arg_word, fks_arg_indexed_rgba, fks_frame_dimensions_ok, fks_return_nobody, fks_return_bool, fks_result_type, fks_result_bool, fks_heap_cells, fks_collect}
 
 -- Per-frame work limits, not security isolation. A host call is also bounded
 -- separately so a script cannot consume unbounded work outside VM instructions.
@@ -42,6 +42,15 @@ task game_set_key(name: word, down: bool) -> bool {
 
 task game_error() -> word { give back game_why }
 
+-- GC checks live cells during VM execution. At successful host boundaries,
+-- compact only if the allocated arena is over budget, then refuse if the
+-- remaining live capacity still exceeds the limit.
+task game_cell_budget_ok() -> bool {
+    if fks_heap_cells() <= GAME_CELL_BUDGET { give back true }
+    fks_collect()
+    give back fks_heap_cells() <= GAME_CELL_BUDGET
+}
+
 task game_fail(why: word, out: ByteBuffer) -> int {
     game_active = false
     game_why = why
@@ -77,6 +86,10 @@ task game_load(name: word, source: word, width: int, height: int, scale: int) ->
     if st != 0 {
         if st == 1 { game_why = "host calls are only allowed inside frame()" }
         else { game_why = fks_error() }
+        give back false
+    }
+    if not game_cell_budget_ok() {
+        game_why = "game exceeds live-cell budget"
         give back false
     }
     game_active = true
@@ -120,6 +133,7 @@ task game_step(delta_ms: int, out: ByteBuffer) -> int {
         st = fks_resume()
     }
     if st != 0 { give back game_fail(fks_error(), out) }
+    if not game_cell_budget_ok() { give back game_fail("game exceeds live-cell budget", out) }
     if fks_result_type() != "bool" { give back game_fail("frame must return a bool", out) }
     if not fks_result_bool() {
         game_active = false
