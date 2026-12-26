@@ -69,6 +69,8 @@ against CPython 3.12.16. Collections is still slower than Python.
 
 A subsequent four-way, same-runner cohort is in [bold VM qualification](bench/vm-bold-qualification/README.md): all seven median wins over CPython 3.12.16; remaining regressions and distinct baselines documented.
 
+The [bulk VM checkpoint](bench/vm-bulk-qualification/README.md) records the further matched gains in list and map workloads: all seven ordinary-path medians beat CPython 3.12.16 in that cohort.
+
 ## Embedding
 
 ```
