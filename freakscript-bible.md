@@ -585,7 +585,14 @@ outputs must match (`tests/common_check.sh path/to/fks`).
   `list(dir) -> result<List<word>, word>`, `delete`.
 - `process::` (host capability `process`) `args() -> List<word>`,
   `env(name) -> maybe<word>`, `exit(code)`,
-  `run(cmd) -> result<word, word>` (captures stdout).
+  `run(cmd) -> result<word, word>` runs one shell command, returning its
+  NUL-free UTF-8 stdout on exit code zero; nonzero exit, spawn failure,
+  invalid output or capture overflow returns `err` (with exit code and
+  valid stderr diagnostics when available). Captures are bounded to 16 MiB
+  per stream; no automatic deadline. On Unix this uses /bin/sh -c;
+  on Windows the COMSPEC shell is invoked using the command-ticket
+  argument convention (complex cmd.exe quoting still needs native
+  Windows conformance).
 
 The CLI host grants every capability. Embedded hosts grant none unless they
 say so; calling a namespace without its capability is a curse:

@@ -8881,6 +8881,59 @@ task nat_gfx_blit() -> void {
 -- ── fs, process ──────────────────────────────────────────────────────────
 pilot mut script_args: List<word> = []
 
+-- process::run retains shell command syntax, but uses one checked child
+-- execution so a failed command can never be reported as ok. The capture
+-- cap is per stream (16 MiB), and zero deadline preserves the blocking
+-- command's previous lifetime semantics. Commands require the process grant.
+fixed pilot SCRIPT_COMMAND_EXITED = 2
+fixed pilot SCRIPT_COMMAND_CAPTURE_LIMIT = 16777216
+
+task script_command(cmd: word) -> void {
+    pilot mut shell = "/bin/sh"
+    if process::platform_is_windows() {
+        shell = process::env("COMSPEC")
+        if shell == "" { shell = "cmd.exe" }
+    }
+    pilot ticket = process::command_new(shell)
+    if process::platform_is_windows() {
+        process::command_arg(ticket, "/D")
+        process::command_arg(ticket, "/S")
+        process::command_arg(ticket, "/C")
+    } else {
+        process::command_arg(ticket, "-c")
+    }
+    process::command_arg(ticket, cmd)
+    pilot status = process::command_run(ticket, 0, SCRIPT_COMMAND_CAPTURE_LIMIT, SCRIPT_COMMAND_CAPTURE_LIMIT)
+    if status != SCRIPT_COMMAND_EXITED {
+        pilot detail = process::command_error(ticket)
+        process::command_release(ticket)
+        ret_err_word("command failed (status {status}): " + detail)
+        give back
+    }
+    pilot exit_code = process::command_exit_code(ticket)
+    if exit_code != 0 {
+        -- stderr may not be valid FREAK text. Do not let a failed binary or
+        -- locale-encoded diagnostic terminate the whole scripting process.
+        pilot err_bytes = process::command_stderr_bytes(ticket)
+        process::command_release(ticket)
+        pilot detail = err_bytes.to_word()
+        pilot mut message = "command exited with code {exit_code}"
+        if err_bytes.status() == 0 and err_bytes.length() == detail.byte_length() and detail != "" {
+            message = message + ": " + detail.trim()
+        }
+        err_bytes.release()
+        ret_err_word(message)
+        give back
+    }
+    pilot bytes = process::command_stdout_bytes(ticket)
+    process::command_release(ticket)
+    pilot output = bytes.to_word()
+    pilot valid = bytes.status() == 0 and bytes.length() == output.byte_length()
+    bytes.release()
+    if not valid { ret_err_word("command stdout is not NUL-free UTF-8") give back }
+    ret_ok(T_WORD, str_new(output), 0.0)
+}
+
 task nat_io(code: int) -> void {
     if code < 1200 {
         if not need_t("fs", 0, T_WORD, "a path") { give back }
@@ -8938,8 +8991,7 @@ task nat_io(code: int) -> void {
         }
         1203 -> {
             if not need_t("process::run", 0, T_WORD, "a word") { give back }
-            pilot out = process::exec_capture(at_word(0))
-            ret_ok(T_WORD, str_new(out), 0.0)
+            script_command(at_word(0))
         }
         _ -> { curse("internal: bad native {code}") }
     }
