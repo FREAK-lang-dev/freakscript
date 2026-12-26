@@ -2426,7 +2426,16 @@ task compile_function(kind: int, name: int, copy_mode: bool) -> int {
     }
     -- body
     if accept_p("=>") {
+        pilot map_body = c_ok() and kind == FN_CLOSURE and at_p("{")
         sub_expr(P_PIPE)
+        -- After =>, braces introduce a map expression, never a statement
+        -- block. Preserve its error and point out the alternate closure form.
+        if map_body and not c_ok() {
+            pilot hint = " Hint: if you meant a closure block, omit '=>': |x| \{ ... \}."
+            if not c_err.ends_with(hint) and (c_err.starts_with("expected ':' between a map key and its value") or c_err.ends_with("is a keyword and cannot be used as a value here")) {
+                c_err = c_err + hint
+            }
+        }
         emit_return_path()
     } else if kind == FN_CLOSURE and not at_p("{") {
         -- |x| expr

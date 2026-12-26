@@ -1,0 +1,2 @@
+pilot f = |x| => {say x}
+--! 'say' is a keyword and cannot be used as a value here Hint: if you meant a closure block, omit '=>': |x| { ... }.

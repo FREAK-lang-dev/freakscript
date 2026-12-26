@@ -1,0 +1,3 @@
+pilot x = 1
+pilot bad = {x}
+--! expected ':' between a map key and its value, found '}'
