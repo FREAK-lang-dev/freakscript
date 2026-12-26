@@ -1,0 +1,2 @@
+say "\u{D800}"
+--! Unicode escape is not a scalar value

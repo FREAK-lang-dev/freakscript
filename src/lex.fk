@@ -97,8 +97,15 @@ task lx_slice(a: int, b: int) -> word {
     pilot mut buf = ByteBuffer::with_capacity(b - a + 1)
     for each i in a..b { buf.write_byte(lx_src[i]) }
     pilot w = buf.to_word()
+    if buf.status() != 0 { lx_fail("source contains invalid UTF-8 or U+0000") }
     buf.release()
     give back w
+}
+
+-- Unicode scalar values exclude the UTF-16 surrogate range (Unicode §3.9).
+fixed pilot UNICODE_MAX_SCALAR = 1114111
+task utf8_is_scalar(cp: int) -> bool {
+    give back cp >= 0 and cp <= UNICODE_MAX_SCALAR and (cp < 55296 or cp > 57343)
 }
 
 task lx_utf8(buf: ByteBuffer, cp: int) -> void {
@@ -127,7 +134,7 @@ task lx_word_part() -> int {
     pilot mut buf = ByteBuffer::with_capacity(32)
     pilot n = lx_src.length()
     pilot mut ending = 0
-    repeat while lx_pos < n and ending == 0 {
+    repeat while lx_pos < n and ending == 0 and lx_err == "" {
         pilot c = lx_src[lx_pos]
         if c == 34 {
             lx_pos += 1
@@ -141,7 +148,7 @@ task lx_word_part() -> int {
             if e == 110 { buf.write_byte(10) }
             else if e == 116 { buf.write_byte(9) }
             else if e == 114 { buf.write_byte(13) }
-            else if e == 48 { buf.write_byte(0) }
+            else if e == 48 { lx_fail("U+0000 is not supported in a word") }
             else if e == 92 { buf.write_byte(92) }
             else if e == 34 { buf.write_byte(34) }
             else if e == 39 { buf.write_byte(39) }
@@ -150,22 +157,30 @@ task lx_word_part() -> int {
             else if e == 117 and lx_at(lx_pos) == 123 {
                 lx_pos += 1
                 pilot mut cp = 0
-                repeat while lx_pos < n and lx_hex(lx_src[lx_pos]) >= 0 {
+                pilot start = lx_pos
+                repeat while lx_pos < n and lx_hex(lx_src[lx_pos]) >= 0 and lx_err == "" {
+                    -- Bound before multiplying: a long escape cannot overflow int.
                     cp = cp * 16 + lx_hex(lx_src[lx_pos])
+                    if cp > UNICODE_MAX_SCALAR { lx_fail("Unicode escape is not a scalar value") }
                     lx_pos += 1
                 }
+                if lx_pos == start { lx_fail("Unicode escape needs at least one hex digit") }
                 if lx_at(lx_pos) == 125 { lx_pos += 1 } else { lx_fail("a \\u\{...\} escape needs its closing brace") }
-                lx_utf8(buf, cp)
+                if not utf8_is_scalar(cp) { lx_fail("Unicode escape is not a scalar value") }
+                if cp == 0 { lx_fail("U+0000 is not supported in a word") }
+                if lx_err == "" { lx_utf8(buf, cp) }
             } else {
                 lx_fail("unknown escape in a word")
             }
         } else {
             if c == 10 { lx_line += 1 }
+            if c == 0 { lx_fail("U+0000 is not supported in a word") }
             buf.write_byte(c)
             lx_pos += 1
         }
     }
     lx_word_text = buf.to_word()
+    if buf.status() != 0 { lx_fail("word contains invalid UTF-8 or U+0000") }
     buf.release()
     give back ending
 }

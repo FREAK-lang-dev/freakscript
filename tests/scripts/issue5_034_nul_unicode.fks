@@ -1,0 +1,2 @@
+say "a\u{0}b"
+--! U+0000 is not supported in a word

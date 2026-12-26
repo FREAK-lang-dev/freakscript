@@ -111,8 +111,10 @@ Contextual (identifiers elsewhere): `with`, `step`, `as`, `to`.
   an `int`.
 - Numbers: `3.14`, `1.0e9`, `2.5e-3`. A literal with `.` or an exponent is a
   `num`.
-- Words: `"text"` with escapes `\n \t \r \0 \\ \" \{ \}` and `\u{1F525}`.
-  `{expr}` inside a word interpolates any expression (§5.6).
+- Words: `"text"` with escapes `\n \t \r \\ \" \{ \}` and `\u{1F525}`.
+  `{expr}` inside a word interpolates any expression (§5.6). Unicode escapes
+  must name a scalar value. U+0000 (including `\0` and `\u{0}`) is not
+  supported by the current word conversion contract and is a load error.
 - Lists `[1, 2, 3]`, maps `{"k": v}`, tuples `(a, b)`, the empty tuple `()`.
   A trailing comma is allowed in all of them.
 
@@ -571,7 +573,11 @@ outputs must match (`tests/common_check.sh path/to/fks`).
   `monotonic_ms() -> int` (elapsed-time clocks, distinct from wall-clock
   `now_ms()`; time capability required).
 - `json::` `parse(w) -> result<value, word>`, `stringify(v) -> word`
-  (`pretty(v)` with indentation). Objects become maps.
+  (`pretty(v)` with indentation). Objects become maps. Because words cannot
+  preserve U+0000 through the current byte-buffer conversion, any JSON string
+  or key containing it produces `err` (never an empty word). Invalid Unicode
+  escapes, unpaired surrogates and unescaped control characters also produce
+  `err`.
 - `fs::` (host capability `fs`) `read(path) -> result<word, word>`,
   `write(path, w) -> result<void, word>`, `append`, `exists -> bool`,
   `list(dir) -> result<List<word>, word>`, `delete`.

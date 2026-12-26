@@ -9,7 +9,7 @@
 -- closures and upvalues are objects: a row in the object table whose block
 -- of slots lives in one shared arena.
 
-use self::lex::{lex_source, lex_count, lex_kind, lex_text, lex_int, lex_num, lex_line, lex_nl, lex_error, lex_error_line, lex_reset}
+use self::lex::{lex_source, lex_count, lex_kind, lex_text, lex_int, lex_num, lex_line, lex_nl, lex_error, lex_error_line, lex_reset, utf8_is_scalar}
 
 -- ── value tags ────────────────────────────────────────────────────────────
 fixed pilot T_NOBODY = 0
@@ -8961,18 +8961,26 @@ task jp_string() -> word {
             else if e == 102 { b.write_byte(12) }
             else if e == 117 {
                 pilot mut cp = jp_hex4()
-                if cp >= 55296 and cp <= 56319 and jp_lit("\\u") {
-                    pilot lo = jp_hex4()
-                    cp = 65536 + (cp - 55296) * 1024 + (lo - 56320)
+                if cp >= 55296 and cp <= 56319 {
+                    if not jp_lit("\\u") { jp_fail("unpaired high surrogate") }
+                    else {
+                        pilot lo = jp_hex4()
+                        if lo < 56320 or lo > 57343 { jp_fail("invalid low surrogate") }
+                        else { cp = 65536 + (cp - 55296) * 1024 + (lo - 56320) }
+                    }
                 }
-                utf8_put(b, cp)
+                if not utf8_is_scalar(cp) { jp_fail("Unicode escape is not a scalar value") }
+                if cp == 0 { jp_fail("U+0000 is not supported in a word") }
+                if jp_err == "" { utf8_put(b, cp) }
             } else { jp_fail("bad escape") }
         } else {
-            b.write_byte(c)
+            if c < 32 { jp_fail("unescaped control character in JSON string") }
+            else { b.write_byte(c) }
             jp_pos += 1
         }
     }
     pilot w = b.to_word()
+    if b.status() != 0 { jp_fail("string contains invalid UTF-8 or U+0000") }
     b.release()
     give back w
 }

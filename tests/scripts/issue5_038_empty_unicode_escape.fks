@@ -1,0 +1,2 @@
+say "\u{}"
+--! Unicode escape needs at least one hex digit
