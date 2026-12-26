@@ -1,0 +1,113 @@
+-- Positive, negative, and signed-crossing ranges with dynamic limits/steps.
+task build(lo, hi, stride, p, q) {
+    pilot m = {}
+    for each i in lo..=hi step stride { m["{p}{i}{q}"] = i }
+    give back m
+}
+pilot a = build(-25, 28, 3, "κ[", "]")
+say a.length()
+say a.keys()
+say a["κ[-25]"]
+say a["κ[26]"]
+pilot b = {}
+for each i in 12..100 step 4 { b["{i}a"] = 3.25 }
+say b.length()
+say b.keys()[0]
+say b.keys()[b.length()-1]
+say b["96a"]
+pilot c = {}
+for each i in -99..-19 step 2 { c["{i}"] = i }
+say c.length()
+say c.keys()[0]
+say c.keys()[c.length()-1]
+say c["-21"]
+-- Aliased object RHS is the original object, not a copied value.
+pilot payload = [1, 2]
+pilot d = {}
+for each i in 0..40 { d["data:{i}"] = payload }
+payload.push(3)
+say d["data:0"]
+say d["data:39"]
+-- A nonempty map must take original order/update behavior.
+pilot existing = {"x3": 123, "x-1": 456}
+for each i in 0..20 { existing["x{i}"] = i }
+say existing.keys()[0]
+say existing.keys()[1]
+say existing["x3"]
+say existing.length()
+-- Invariant numeric prefix isn't eligible as a raw word; render normally.
+pilot numpre = 7
+pilot nmap = {}
+for each i in 0..20 { nmap["{numpre}:{i}"] = i }
+say nmap["7:19"]
+-- Long/external affix must take the original long-word renderer.
+pilot longpre = "this-prefix-is-too-long"
+pilot lmap = {}
+for each i in -18..18 { lmap["{longpre}{i}"] = i }
+say lmap["this-prefix-is-too-long17"]
+-- An arithmetic RHS is a different bytecode shape.
+pilot rhs = {}
+for each i in 0..20 { rhs["x{i}"] = i * 2 }
+say rhs["x19"]
+-- Empty range and small count remain ordinary.
+pilot small = {}
+for each i in 7..7 { small["x{i}"] = i }
+for each i in 7..10 { small["x{i}"] = i }
+say small.keys()
+-- Long decimal endpoint refuses instead of risking truncation or overflow.
+pilot high = {}
+for each i in 9223372036854775780..=9223372036854775807 { high["{i}"] = i }
+say high.length()
+say high["9223372036854775807"]
+pilot low = {}
+for each i in (-9223372036854775807 - 1)..(-9223372036854775780) { low["{i}"] = i }
+say low.length()
+say low["-9223372036854775808"]
+-- Clear and repeat independently: no stale native key/index state.
+b.clear()
+for each i in 0..32 { b["{i}"] = false }
+say b["31"]
+say b.length()
+-- A user doctrine must still receive every indexed assignment.
+shape Bag { values }
+impl IndexMut for Bag {
+    task set_index(self, key, item) {
+        self.values.push(key + "=" + item.to_word())
+    }
+}
+pilot bag = Bag { values: [] }
+for each i in 0..20 { bag["x{i}"] = i }
+say bag.values.length()
+say bag.values[0]
+say bag.values[19]
+--> 18
+--> ["κ[-25]", "κ[-22]", "κ[-19]", "κ[-16]", "κ[-13]", "κ[-10]", "κ[-7]", "κ[-4]", "κ[-1]", "κ[2]", "κ[5]", "κ[8]", "κ[11]", "κ[14]", "κ[17]", "κ[20]", "κ[23]", "κ[26]"]
+--> -25
+--> 26
+--> 22
+--> 12a
+--> 96a
+--> 3.25
+--> 40
+--> -99
+--> -21
+--> -21
+--> [1, 2, 3]
+--> [1, 2, 3]
+--> x3
+--> x-1
+--> 3
+--> 21
+--> 19
+--> 17
+--> 38
+--> ["x7", "x8", "x9"]
+--> 28
+--> 9223372036854775807
+--> 28
+--> -9223372036854775808
+--> false
+--> 32
+--> 20
+--> x0=0
+--> x19=19
