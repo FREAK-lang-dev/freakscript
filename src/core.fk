@@ -130,6 +130,8 @@ fixed pilot OP_INC_LOCAL = 86
 fixed pilot OP_LT_LOCAL_JUMP = 87
 fixed pilot OP_TOP_RETURN = 88
 fixed pilot OP_USE = 89
+-- Fuser-only: render interpolation and immediately consume it as an index.
+fixed pilot OP_INTERP_INDEX = 90
 
 -- ── names: interned identifiers ──────────────────────────────────────────
 pilot mut nm_text: List<word> = []
@@ -716,6 +718,27 @@ task map_find(id: int, t: int, i: int) -> int {
     pilot e = map_probe(id, t, i, key_hash(t, i))
     if e < 0 { give back 0 - 1 }
     give back e
+}
+
+-- An immediately consumed interpolated word need not enter the VM word pool.
+-- This uses the same checksum, probing and byte equality as ordinary keys.
+task map_find_word(id: int, text: word) -> int {
+    pilot cap = ob_b(id)
+    pilot mask = cap - 1
+    pilot idx = ob_a(id)
+    pilot entries = ob_start(id)
+    pilot hash = text.checksum()
+    pilot mut s = hash & mask
+    repeat cap times {
+        pilot e = ar_i(idx + s)
+        if e == 0 { give back 0 - 1 }
+        pilot k = entries + (e - 1) * 2
+        if ar_t(idx + s) == hash and ar_t(k) == T_WORD {
+            if st_text[ar_i(k)] == text { give back e - 1 }
+        }
+        s = (s + 1) & mask
+    }
+    give back 0 - 1
 }
 
 task map_rebuild(id: int, want: int) -> void {
@@ -2105,9 +2128,13 @@ task prefix() -> void {
 task interpolation() -> void {
     pilot mut n = 0
     pilot t0 = c_temp
-    emit_word(ttext(0))
-    n += 1
-    c_temp += 1
+    -- Literal empty chunks have no rendered bytes or side effects. Keep
+    -- expression evaluation order and track only values actually emitted.
+    if ttext(0) != "" {
+        emit_word(ttext(0))
+        n += 1
+        c_temp += 1
+    }
     advance()
     repeat while c_ok() {
         nested_expr()
@@ -2115,13 +2142,17 @@ task interpolation() -> void {
         c_temp += 1
         pilot k = tkind(0)
         if k == TK_SMID_ {
-            emit_word(ttext(0))
-            n += 1
-            c_temp += 1
+            if ttext(0) != "" {
+                emit_word(ttext(0))
+                n += 1
+                c_temp += 1
+            }
             advance()
         } else if k == TK_STAIL_ {
-            emit_word(ttext(0))
-            n += 1
+            if ttext(0) != "" {
+                emit_word(ttext(0))
+                n += 1
+            }
             advance()
             break
         } else {
@@ -5145,6 +5176,18 @@ task do_return() -> void {
 pilot mut text_buf = ByteBuffer::with_capacity(256)
 
 -- one plain instruction; pc is already past its opcode
+-- Render the already-evaluated interpolation arguments without touching the
+-- VM stack or publishing a pooled word. display behavior is shared by both
+-- the ordinary interpolation and immediate indexed-consumption instruction.
+task render_interpolation(n: int) -> word {
+    text_buf.clear()
+    for each k in 0..n {
+        pilot q = sp - n + k
+        show_into(text_buf, vs_t(q), vs_i(q), vs_f(q), false, 0)
+    }
+    give back text_buf.to_word()
+}
+
 task run_plain(op: int) -> void {
     when op {
         1 -> {
@@ -5567,12 +5610,7 @@ task run_plain(op: int) -> void {
         75 -> {
             pilot n = code(pc)
             pc += 1
-            text_buf.clear()
-            for each k in 0..n {
-                pilot q = sp - n + k
-                show_into(text_buf, vs_t(q), vs_i(q), vs_f(q), false, 0)
-            }
-            pilot w = text_buf.to_word()
+            pilot w = render_interpolation(n)
             sp -= n
             push_v(T_WORD, str_new(w), 0.0)
         }
@@ -5662,6 +5700,32 @@ task run_plain(op: int) -> void {
             pilot mi = code(pc)
             pc += 1
             use_module(mi)
+        }
+        90 -> {
+            -- The receiver is directly beneath the rendered arguments. On
+            -- map success, consume the temporary without creating a VM word
+            -- record. Other receivers and missing keys keep ordinary index
+            -- dispatch and the original diagnostic/source mapping.
+            pilot n = code(pc)
+            pc += 1
+            pilot w = render_interpolation(n)
+            sp -= n
+            pilot a = sp - 1
+            pilot mut hit = false
+            if vs_t(a) == T_MAP {
+                pilot id = vs_i(a)
+                pilot e = map_find_word(id, w)
+                if e >= 0 {
+                    pilot q = ob_start(id) + e * 2 + 1
+                    vs_t_set(a, ar_t(q))
+                    vs_i_set(a, ar_i(q))
+                    hit = true
+                }
+            }
+            if not hit {
+                push_v(T_WORD, str_new(w), 0.0)
+                index_op()
+            }
         }
         _ -> { curse("internal: bad opcode {op} at {pc - 1}") }
     }
@@ -6803,6 +6867,14 @@ task fuse_one(at: int) -> int {
         pilot a = fz_take()
         fz_flush(0)
         give back fz_with_dest(F_ADD + op - OP_ADD, a, b, at, next)
+    }
+    if op == OP_INTERP and next < fz_code.length() and fz_lead[next] == 0 and fz_code[next] == OP_INDEX {
+        -- No jump enters the consumer independently. Flush receiver and
+        -- all rendered arguments before replacing these two instructions.
+        fz_flush(0)
+        fz_out(OP_INTERP_INDEX, next)
+        fz_out(fz_code[at + 1], next)
+        give back next + 1
     }
     if op == OP_INDEX {
         pilot b = fz_take()
