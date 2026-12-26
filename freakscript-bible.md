@@ -537,7 +537,8 @@ outputs must match (`tests/common_check.sh path/to/fks`).
 ### 13.2 Methods
 
 - **int**: `to_num`, `to_word`, `abs`, `min(o)`, `max(o)`, `clamp(lo, hi)`,
-  `pow(e)`.
+  `pow(e)`, `to_char() -> word` (Unicode scalar, curse if out of range,
+  a surrogate, or U+0000 which is unsupported).
 - **num**: `to_int` (truncates), `to_word`, `round`, `floor`, `ceil`, `abs`,
   `sqrt`, `min`, `max`, `clamp`, `pow`, `to_fixed(digits) -> word`,
   `is_nan`, `is_finite`.
@@ -547,7 +548,8 @@ outputs must match (`tests/common_check.sh path/to/fks`).
   `lines`, `chars`, `slice(a, b)` (characters), `repeat(n)`, `reverse`,
   `to_int -> int` (curse on bad text), `to_num`, `parse_int -> maybe<int>`,
   `parse_num -> maybe<num>`, `byte_at(i) -> int`, `char_at(i) -> word`,
-  `is_empty`.
+  `code_at(i) -> int` (Unicode scalar at zero-based character index, not
+  byte offset; curses on out-of-range indices or malformed UTF-8), `is_empty`.
 - **List**: `length`, `is_empty`, `push`, `pop -> maybe`, `insert(i, v)`,
   `remove_at(i) -> value`, `get(i) -> maybe`, `first`, `last` (maybe),
   `contains`, `index_of -> maybe<int>`, `map(f)`, `filter(f)`,

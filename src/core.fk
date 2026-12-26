@@ -251,6 +251,37 @@ task utf8_width(w: word, i: int) -> int {
     give back 1
 }
 
+-- Decode one strict UTF-8 scalar, or -1 on malformed input. Unlike byte_at,
+-- this checks lead/continuation bytes, overlong encodings and surrogate values.
+task utf8_scalar_at(w: word, off: int) -> int {
+    pilot b = w.byte_at(off)
+    if b < 128 { give back b }
+    pilot mut width = 0
+    pilot mut cp = 0
+    pilot mut minimum = 0
+    if b >= 194 and b <= 223 {
+        width = 2
+        cp = b - 192
+        minimum = 128
+    } else if b >= 224 and b <= 239 {
+        width = 3
+        cp = b - 224
+        minimum = 2048
+    } else if b >= 240 and b <= 244 {
+        width = 4
+        cp = b - 240
+        minimum = 65536
+    } else { give back 0 - 1 }
+    if width > w.byte_length() - off { give back 0 - 1 }
+    for each j in 1..width {
+        pilot c = w.byte_at(off + j)
+        if c < 128 or c > 191 { give back 0 - 1 }
+        cp = cp * 64 + c - 128
+    }
+    if cp < minimum or not utf8_is_scalar(cp) { give back 0 - 1 }
+    give back cp
+}
+
 task word_bytes(w: word, a: int, len: int) -> word {
     if len <= 0 { give back "" }
     give back w.substring(a, len)
@@ -7233,6 +7264,7 @@ task std_install() -> void {
     def_method(T_INT, "clamp", 105, 3)
     def_method(T_INT, "pow", 106, 2)
     def_method(T_INT, "to_int", 107, 1)
+    def_method(T_INT, "to_char", 108, 1)
     -- num
     def_method(T_NUM, "to_int", 200, 1)
     def_method(T_NUM, "to_word", 201, 1)
@@ -7280,6 +7312,7 @@ task std_install() -> void {
     def_method(T_WORD, "char_at", 323, 2)
     def_method(T_WORD, "is_empty", 324, 1)
     def_method(T_WORD, "to_word", 325, 1)
+    def_method(T_WORD, "code_at", 326, 2)
     def_method(T_WORD, "to_upper", 302, 1)
     def_method(T_WORD, "to_lower", 303, 1)
     -- list
@@ -7595,6 +7628,26 @@ task nat_number(code: int) -> void {
             }
         }
         107 -> { ret_int(i) }
+        108 -> {
+            if not utf8_is_scalar(i) {
+                curse("to_char requires a Unicode scalar value")
+                give back
+            }
+            if i == 0 {
+                curse("U+0000 is not supported in a word")
+                give back
+            }
+            pilot mut b = ByteBuffer::with_capacity(4)
+            utf8_put(b, i)
+            pilot w = b.to_word()
+            pilot good = b.status() == 0
+            b.release()
+            if not good {
+                curse("to_char could not construct a word")
+                give back
+            }
+            ret_word(w)
+        }
         200 -> {
             if not num_to_int_ok(f) {
                 curse("{f} doesn't fit in an int")
@@ -7973,6 +8026,34 @@ task nat_word(code: int) -> void {
         }
         324 -> { ret_bool(w == "") }
         325 -> { ret_v(T_WORD, at_i(0), 0.0) }
+        326 -> {
+            if not need_t("code_at", 1, T_INT, "an int") { give back }
+            pilot k = at_i(1)
+            if k < 0 {
+                index_curse(k, utf8_len(w), "word")
+                give back
+            }
+            pilot mut off = 0
+            pilot mut ci = 0
+            repeat while off < w.byte_length() {
+                pilot cp = utf8_scalar_at(w, off)
+                if cp < 0 {
+                    curse("code_at encountered invalid UTF-8")
+                    give back
+                }
+                if cp == 0 {
+                    curse("U+0000 is not supported in a word")
+                    give back
+                }
+                if ci == k {
+                    ret_int(cp)
+                    give back
+                }
+                off += utf8_width(w, off)
+                ci += 1
+            }
+            index_curse(k, ci, "word")
+        }
         _ -> { curse("internal: bad native {code}") }
     }
 }

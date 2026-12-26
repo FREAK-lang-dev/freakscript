@@ -1,0 +1,2 @@
+say 55296.to_char()
+--! to_char requires a Unicode scalar value

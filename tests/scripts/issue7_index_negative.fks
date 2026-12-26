@@ -1,0 +1,2 @@
+say "é".code_at(-1)
+--! index -1 is out of range for a word of 1
