@@ -5795,8 +5795,45 @@ task set_index_slow(a: int, b: int, c: int, depth: int) -> void {
 
 -- The VM: packed instructions here, plain ones in run_plain.
 task vm_loop() -> int {
-    vm_status = ST_RUN
-    repeat while vm_status == ST_RUN {
+    -- Snapshot immutable VM constants once; FREAK 0.16.1 cannot always fold
+    -- their global initialization across interpreter helper calls. This keeps
+    -- their definitions centralized and borrows no mutable VM state.
+    pilot vm_fr_normal = FR_NORMAL
+    pilot vm_f_call = F_CALL
+    pilot vm_f_first = F_FIRST
+    pilot vm_f_get_field = F_GET_FIELD
+    pilot vm_f_index_condition = F_INDEX_CONDITION
+    pilot vm_f_invoke = F_INVOKE
+    pilot vm_f_jump = F_JUMP
+    pilot vm_f_jump_if_false = F_JUMP_IF_FALSE
+    pilot vm_f_jump_if_true = F_JUMP_IF_TRUE
+    pilot vm_f_loop_lt = F_LOOP_LT
+    pilot vm_f_new = F_NEW
+    pilot vm_f_popn = F_POPN
+    pilot vm_f_set_field = F_SET_FIELD
+    pilot vm_imm0 = IMM0
+    pilot vm_imm_zero = IMM_ZERO
+    pilot vm_int_max = INT_MAX
+    pilot vm_int_min = INT_MIN
+    pilot vm_local0 = LOCAL0
+    pilot vm_op_add = OP_ADD
+    pilot vm_op_div = OP_DIV
+    pilot vm_op_mod = OP_MOD
+    pilot vm_op_mul = OP_MUL
+    pilot vm_op_sub = OP_SUB
+    pilot vm_st_run = ST_RUN
+    pilot vm_t_bool = T_BOOL
+    pilot vm_t_func = T_FUNC
+    pilot vm_t_inst = T_INST
+    pilot vm_t_int = T_INT
+    pilot vm_t_list = T_LIST
+    pilot vm_t_map = T_MAP
+    pilot vm_t_num = T_NUM
+    pilot vm_t_pixels = T_PIXELS
+    pilot vm_t_undef = T_UNDEF
+    pilot vm_t_var = T_VAR
+    vm_status = vm_st_run
+    repeat while vm_status == vm_st_run {
         if gc_wanted { gc_collect() }
         if budget_steps > 0 {
             steps_left -= 1
@@ -5807,39 +5844,39 @@ task vm_loop() -> int {
         }
         pilot w = code(pc)
         pc += 1
-        if w < F_FIRST {
+        if w < vm_f_first {
             run_plain(w)
             continue
         }
         pilot op = w & 255
-        if op >= F_JUMP {
+        if op >= vm_f_jump {
             -- one operand, from bit 8
-            if op == F_JUMP {
+            if op == vm_f_jump {
                 pc = w >> 8
                 continue
             }
-            if op == F_CALL {
+            if op == vm_f_call {
                 pilot n = w >> 8
                 pilot at = sp - n - 1
-                if vs_t(at) == T_FUNC { call_func(vs_i(at), n, at, FR_NORMAL) } else { call_value(at, n) }
+                if vs_t(at) == vm_t_func { call_func(vs_i(at), n, at, vm_fr_normal) } else { call_value(at, n) }
                 continue
             }
-            if op == F_POPN {
+            if op == vm_f_popn {
                 sp -= w >> 8
                 continue
             }
-            if op == F_INVOKE {
+            if op == vm_f_invoke {
                 invoke_cached(w)
                 continue
             }
-            if op == F_NEW {
+            if op == vm_f_new {
                 new_fused(w)
                 continue
             }
             pilot q = sp - 1
-            if vs_t(q) == T_BOOL {
+            if vs_t(q) == vm_t_bool {
                 sp = q
-                if op == F_JUMP_IF_FALSE {
+                if op == vm_f_jump_if_false {
                     if vs_i(q) == 0 { pc = w >> 8 }
                 } else {
                     if vs_i(q) != 0 { pc = w >> 8 }
@@ -5855,12 +5892,12 @@ task vm_loop() -> int {
         pilot b = (w >> 26) & 262143
         pilot depth = sp
         pilot mut qb = b
-        pilot mut tb = T_INT
-        pilot mut xb = b - IMM_ZERO
-        if op < F_GET_FIELD or op == F_SET_FIELD or op >= F_LOOP_LT {
-            if b < IMM0 or b >= LOCAL0 {
-                if b >= LOCAL0 {
-                    qb = fbase + b - LOCAL0
+        pilot mut tb = vm_t_int
+        pilot mut xb = b - vm_imm_zero
+        if op < vm_f_get_field or op == vm_f_set_field or op >= vm_f_loop_lt {
+            if b < vm_imm0 or b >= vm_local0 {
+                if b >= vm_local0 {
+                    qb = fbase + b - vm_local0
                 } else if b == 0 {
                     sp -= 1
                     qb = sp
@@ -5870,11 +5907,11 @@ task vm_loop() -> int {
             }
         }
         pilot mut qa = a
-        pilot mut ta = T_INT
-        pilot mut xa = a - IMM_ZERO
-        if a < IMM0 or a >= LOCAL0 {
-            if a >= LOCAL0 {
-                qa = fbase + a - LOCAL0
+        pilot mut ta = vm_t_int
+        pilot mut xa = a - vm_imm_zero
+        if a < vm_imm0 or a >= vm_local0 {
+            if a >= vm_local0 {
+                qa = fbase + a - vm_local0
             } else if a == 0 {
                 sp -= 1
                 qa = sp
@@ -5890,72 +5927,72 @@ task vm_loop() -> int {
         when op {
             100 -> {
                 -- F_ADD
-                if ta == T_INT and tb == T_INT {
-                    if (xb >= 0 and xa <= INT_MAX - xb) or (xb < 0 and xa >= INT_MIN - xb) {
-                        tr = T_INT
+                if ta == vm_t_int and tb == vm_t_int {
+                    if (xb >= 0 and xa <= vm_int_max - xb) or (xb < 0 and xa >= vm_int_min - xb) {
+                        tr = vm_t_int
                         xr = xa + xb
                     }
-                } else if ta == T_NUM and tb == T_NUM {
-                    tr = T_NUM
+                } else if ta == vm_t_num and tb == vm_t_num {
+                    tr = vm_t_num
                     nr = vs_f(qa) + vs_f(qb)
                 }
-                if tr < 0 { slow_binary(OP_ADD, a, b, depth) }
+                if tr < 0 { slow_binary(vm_op_add, a, b, depth) }
             }
             101 -> {
                 -- F_SUB
-                if ta == T_INT and tb == T_INT {
-                    if (xb >= 0 and xa >= INT_MIN + xb) or (xb < 0 and xa <= INT_MAX + xb) {
-                        tr = T_INT
+                if ta == vm_t_int and tb == vm_t_int {
+                    if (xb >= 0 and xa >= vm_int_min + xb) or (xb < 0 and xa <= vm_int_max + xb) {
+                        tr = vm_t_int
                         xr = xa - xb
                     }
-                } else if ta == T_NUM and tb == T_NUM {
-                    tr = T_NUM
+                } else if ta == vm_t_num and tb == vm_t_num {
+                    tr = vm_t_num
                     nr = vs_f(qa) - vs_f(qb)
                 }
-                if tr < 0 { slow_binary(OP_SUB, a, b, depth) }
+                if tr < 0 { slow_binary(vm_op_sub, a, b, depth) }
             }
             102 -> {
                 -- F_MUL: products of 31-bit ints can't overflow
-                if ta == T_INT and tb == T_INT {
+                if ta == vm_t_int and tb == vm_t_int {
                     if xa < 2147483648 and xa > 0 - 2147483648 and xb < 2147483648 and xb > 0 - 2147483648 {
-                        tr = T_INT
+                        tr = vm_t_int
                         xr = xa * xb
                     }
-                } else if ta == T_NUM and tb == T_NUM {
-                    tr = T_NUM
+                } else if ta == vm_t_num and tb == vm_t_num {
+                    tr = vm_t_num
                     nr = vs_f(qa) * vs_f(qb)
                 }
-                if tr < 0 { slow_binary(OP_MUL, a, b, depth) }
+                if tr < 0 { slow_binary(vm_op_mul, a, b, depth) }
             }
             103 -> {
                 -- F_DIV: a positive divisor can neither trap nor overflow
-                if ta == T_INT and tb == T_INT {
+                if ta == vm_t_int and tb == vm_t_int {
                     if xb > 0 {
-                        tr = T_INT
+                        tr = vm_t_int
                         xr = xa / xb
                     }
-                } else if ta == T_NUM and tb == T_NUM {
-                    tr = T_NUM
+                } else if ta == vm_t_num and tb == vm_t_num {
+                    tr = vm_t_num
                     nr = vs_f(qa) / vs_f(qb)
                 }
-                if tr < 0 { slow_binary(OP_DIV, a, b, depth) }
+                if tr < 0 { slow_binary(vm_op_div, a, b, depth) }
             }
             104 -> {
                 -- F_MOD
-                if ta == T_INT and tb == T_INT and xb > 0 {
-                    tr = T_INT
+                if ta == vm_t_int and tb == vm_t_int and xb > 0 {
+                    tr = vm_t_int
                     xr = xa % xb
                 } else {
-                    slow_binary(OP_MOD, a, b, depth)
+                    slow_binary(vm_op_mod, a, b, depth)
                 }
             }
             105 -> {
                 -- F_CMP: ==
-                if ta == T_INT and tb == T_INT {
-                    tr = T_BOOL
+                if ta == vm_t_int and tb == vm_t_int {
+                    tr = vm_t_bool
                     if xa == xb { xr = 1 }
-                } else if ta == T_NUM and tb == T_NUM {
-                    tr = T_BOOL
+                } else if ta == vm_t_num and tb == vm_t_num {
+                    tr = vm_t_bool
                     if vs_f(qa) == vs_f(qb) { xr = 1 }
                 } else {
                     slow_compare(0, a, b, depth)
@@ -5963,11 +6000,11 @@ task vm_loop() -> int {
             }
             106 -> {
                 -- F_CMP: !=
-                if ta == T_INT and tb == T_INT {
-                    tr = T_BOOL
+                if ta == vm_t_int and tb == vm_t_int {
+                    tr = vm_t_bool
                     if xa != xb { xr = 1 }
-                } else if ta == T_NUM and tb == T_NUM {
-                    tr = T_BOOL
+                } else if ta == vm_t_num and tb == vm_t_num {
+                    tr = vm_t_bool
                     if vs_f(qa) != vs_f(qb) { xr = 1 }
                 } else {
                     slow_compare(1, a, b, depth)
@@ -5975,11 +6012,11 @@ task vm_loop() -> int {
             }
             107 -> {
                 -- F_CMP: <
-                if ta == T_INT and tb == T_INT {
-                    tr = T_BOOL
+                if ta == vm_t_int and tb == vm_t_int {
+                    tr = vm_t_bool
                     if xa < xb { xr = 1 }
-                } else if ta == T_NUM and tb == T_NUM {
-                    tr = T_BOOL
+                } else if ta == vm_t_num and tb == vm_t_num {
+                    tr = vm_t_bool
                     if vs_f(qa) < vs_f(qb) { xr = 1 }
                 } else {
                     slow_compare(2, a, b, depth)
@@ -5987,11 +6024,11 @@ task vm_loop() -> int {
             }
             108 -> {
                 -- F_CMP: <=
-                if ta == T_INT and tb == T_INT {
-                    tr = T_BOOL
+                if ta == vm_t_int and tb == vm_t_int {
+                    tr = vm_t_bool
                     if xa <= xb { xr = 1 }
-                } else if ta == T_NUM and tb == T_NUM {
-                    tr = T_BOOL
+                } else if ta == vm_t_num and tb == vm_t_num {
+                    tr = vm_t_bool
                     if not (vs_f(qa) > vs_f(qb)) { xr = 1 }
                 } else {
                     slow_compare(3, a, b, depth)
@@ -5999,11 +6036,11 @@ task vm_loop() -> int {
             }
             109 -> {
                 -- F_CMP: >
-                if ta == T_INT and tb == T_INT {
-                    tr = T_BOOL
+                if ta == vm_t_int and tb == vm_t_int {
+                    tr = vm_t_bool
                     if xa > xb { xr = 1 }
-                } else if ta == T_NUM and tb == T_NUM {
-                    tr = T_BOOL
+                } else if ta == vm_t_num and tb == vm_t_num {
+                    tr = vm_t_bool
                     if vs_f(qa) > vs_f(qb) { xr = 1 }
                 } else {
                     slow_compare(4, a, b, depth)
@@ -6011,11 +6048,11 @@ task vm_loop() -> int {
             }
             110 -> {
                 -- F_CMP: >=
-                if ta == T_INT and tb == T_INT {
-                    tr = T_BOOL
+                if ta == vm_t_int and tb == vm_t_int {
+                    tr = vm_t_bool
                     if xa >= xb { xr = 1 }
-                } else if ta == T_NUM and tb == T_NUM {
-                    tr = T_BOOL
+                } else if ta == vm_t_num and tb == vm_t_num {
+                    tr = vm_t_bool
                     if not (vs_f(qa) < vs_f(qb)) { xr = 1 }
                 } else {
                     slow_compare(5, a, b, depth)
@@ -6023,72 +6060,72 @@ task vm_loop() -> int {
             }
             111 -> {
                 -- F_CMP_JUMP: ==
-                if ta == T_INT and tb == T_INT {
+                if ta == vm_t_int and tb == vm_t_int {
                     pilot j = code(pc)
-                    if (xa == xb) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
-                } else if ta == T_NUM and tb == T_NUM {
+                    if (xa == xb) == (j & 255 == vm_f_jump_if_true) { pc = j >> 8 } else { pc += 1 }
+                } else if ta == vm_t_num and tb == vm_t_num {
                     pilot j = code(pc)
-                    if (vs_f(qa) == vs_f(qb)) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                    if (vs_f(qa) == vs_f(qb)) == (j & 255 == vm_f_jump_if_true) { pc = j >> 8 } else { pc += 1 }
                 } else {
                     slow_compare(0, a, b, depth)
                 }
             }
             112 -> {
                 -- F_CMP_JUMP: !=
-                if ta == T_INT and tb == T_INT {
+                if ta == vm_t_int and tb == vm_t_int {
                     pilot j = code(pc)
-                    if (xa != xb) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
-                } else if ta == T_NUM and tb == T_NUM {
+                    if (xa != xb) == (j & 255 == vm_f_jump_if_true) { pc = j >> 8 } else { pc += 1 }
+                } else if ta == vm_t_num and tb == vm_t_num {
                     pilot j = code(pc)
-                    if (vs_f(qa) != vs_f(qb)) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                    if (vs_f(qa) != vs_f(qb)) == (j & 255 == vm_f_jump_if_true) { pc = j >> 8 } else { pc += 1 }
                 } else {
                     slow_compare(1, a, b, depth)
                 }
             }
             113 -> {
                 -- F_CMP_JUMP: <
-                if ta == T_INT and tb == T_INT {
+                if ta == vm_t_int and tb == vm_t_int {
                     pilot j = code(pc)
-                    if (xa < xb) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
-                } else if ta == T_NUM and tb == T_NUM {
+                    if (xa < xb) == (j & 255 == vm_f_jump_if_true) { pc = j >> 8 } else { pc += 1 }
+                } else if ta == vm_t_num and tb == vm_t_num {
                     pilot j = code(pc)
-                    if (vs_f(qa) < vs_f(qb)) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                    if (vs_f(qa) < vs_f(qb)) == (j & 255 == vm_f_jump_if_true) { pc = j >> 8 } else { pc += 1 }
                 } else {
                     slow_compare(2, a, b, depth)
                 }
             }
             114 -> {
                 -- F_CMP_JUMP: <=
-                if ta == T_INT and tb == T_INT {
+                if ta == vm_t_int and tb == vm_t_int {
                     pilot j = code(pc)
-                    if (xa <= xb) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
-                } else if ta == T_NUM and tb == T_NUM {
+                    if (xa <= xb) == (j & 255 == vm_f_jump_if_true) { pc = j >> 8 } else { pc += 1 }
+                } else if ta == vm_t_num and tb == vm_t_num {
                     pilot j = code(pc)
-                    if (not (vs_f(qa) > vs_f(qb))) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                    if (not (vs_f(qa) > vs_f(qb))) == (j & 255 == vm_f_jump_if_true) { pc = j >> 8 } else { pc += 1 }
                 } else {
                     slow_compare(3, a, b, depth)
                 }
             }
             115 -> {
                 -- F_CMP_JUMP: >
-                if ta == T_INT and tb == T_INT {
+                if ta == vm_t_int and tb == vm_t_int {
                     pilot j = code(pc)
-                    if (xa > xb) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
-                } else if ta == T_NUM and tb == T_NUM {
+                    if (xa > xb) == (j & 255 == vm_f_jump_if_true) { pc = j >> 8 } else { pc += 1 }
+                } else if ta == vm_t_num and tb == vm_t_num {
                     pilot j = code(pc)
-                    if (vs_f(qa) > vs_f(qb)) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                    if (vs_f(qa) > vs_f(qb)) == (j & 255 == vm_f_jump_if_true) { pc = j >> 8 } else { pc += 1 }
                 } else {
                     slow_compare(4, a, b, depth)
                 }
             }
             116 -> {
                 -- F_CMP_JUMP: >=
-                if ta == T_INT and tb == T_INT {
+                if ta == vm_t_int and tb == vm_t_int {
                     pilot j = code(pc)
-                    if (xa >= xb) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
-                } else if ta == T_NUM and tb == T_NUM {
+                    if (xa >= xb) == (j & 255 == vm_f_jump_if_true) { pc = j >> 8 } else { pc += 1 }
+                } else if ta == vm_t_num and tb == vm_t_num {
                     pilot j = code(pc)
-                    if (not (vs_f(qa) < vs_f(qb))) == (j & 255 == F_JUMP_IF_TRUE) { pc = j >> 8 } else { pc += 1 }
+                    if (not (vs_f(qa) < vs_f(qb))) == (j & 255 == vm_f_jump_if_true) { pc = j >> 8 } else { pc += 1 }
                 } else {
                     slow_compare(5, a, b, depth)
                 }
@@ -6096,10 +6133,10 @@ task vm_loop() -> int {
             117 -> {
                 -- F_INDEX, optionally with its following false jump.
                 -- Only a checked list bool can skip the result stack slot.
-                if (w & F_INDEX_CONDITION) != 0 {
-                    if ta == T_LIST and tb == T_INT and xb >= 0 and xb < ob_len(xa) {
+                if (w & vm_f_index_condition) != 0 {
+                    if ta == vm_t_list and tb == vm_t_int and xb >= 0 and xb < ob_len(xa) {
                         pilot q = ob_start(xa) + xb
-                        if ar_t(q) == T_BOOL {
+                        if ar_t(q) == vm_t_bool {
                             if ar_i(q) == 0 { pc = code(pc) >> 8 } else { pc += 1 }
                             continue
                         }
@@ -6111,28 +6148,28 @@ task vm_loop() -> int {
                     continue
                 }
                 pilot mut hit = false
-                if ta == T_LIST and tb == T_INT {
+                if ta == vm_t_list and tb == vm_t_int {
                     if xb >= 0 and xb < ob_len(xa) {
                         pilot q = ob_start(xa) + xb
                         hit = true
                         tr = ar_t(q)
                         xr = ar_i(q)
-                        if tr == T_NUM { nr = ar_f(q) }
+                        if tr == vm_t_num { nr = ar_f(q) }
                     }
                 }
-                if ta == T_PIXELS and tb == T_INT and xb >= 0 and xb < ob_len(xa) {
+                if ta == vm_t_pixels and tb == vm_t_int and xb >= 0 and xb < ob_len(xa) {
                     hit = true
-                    tr = T_INT
+                    tr = vm_t_int
                     xr = pixels_read(xa, xb)
                 }
-                if ta == T_MAP and key_ok(tb) {
+                if ta == vm_t_map and key_ok(tb) {
                     pilot e = map_find(xa, tb, xb)
                     if e >= 0 {
                         pilot q = ob_start(xa) + e * 2 + 1
                         hit = true
                         tr = ar_t(q)
                         xr = ar_i(q)
-                        if tr == T_NUM { nr = ar_f(q) }
+                        if tr == vm_t_num { nr = ar_f(q) }
                     }
                 }
                 if not hit {
@@ -6151,7 +6188,7 @@ task vm_loop() -> int {
                     pilot obj = depth - 3
                     pilot ix = obj + 1
                     pilot value = ix + 1
-                    if vs_t(obj) == T_LIST and vs_t(ix) == T_INT {
+                    if vs_t(obj) == vm_t_list and vs_t(ix) == vm_t_int {
                         pilot id = vs_i(obj)
                         pilot k = vs_i(ix)
                         if k >= 0 and k < ob_len(id) {
@@ -6163,18 +6200,18 @@ task vm_loop() -> int {
                         }
                     }
                 }
-                if c != 0 and ta == T_LIST and tb == T_INT {
+                if c != 0 and ta == vm_t_list and tb == vm_t_int {
                     if xb >= 0 and xb < ob_len(xa) {
                         pilot q = ob_start(xa) + xb
-                        if c >= IMM0 and c < LOCAL0 {
+                        if c >= vm_imm0 and c < vm_local0 {
                             hit = true
-                            ar_t_set(q, T_INT)
-                            ar_i_set(q, c - IMM_ZERO)
+                            ar_t_set(q, vm_t_int)
+                            ar_i_set(q, c - vm_imm_zero)
                         } else {
                             pilot mut v = c
-                            if c >= LOCAL0 { v = fbase + c - LOCAL0 }
+                            if c >= vm_local0 { v = fbase + c - vm_local0 }
                             pilot tv = vs_t(v)
-                            if tv != T_UNDEF {
+                            if tv != vm_t_undef {
                                 hit = true
                                 ar_t_set(q, tv)
                                 ar_i_set(q, vs_i(v))
@@ -6182,29 +6219,29 @@ task vm_loop() -> int {
                         }
                     }
                 }
-                if c != 0 and ta == T_PIXELS and tb == T_INT and xb >= 0 and xb < ob_len(xa) {
+                if c != 0 and ta == vm_t_pixels and tb == vm_t_int and xb >= 0 and xb < ob_len(xa) {
                     pilot mut value = 0 - 1
-                    if c >= IMM0 and c < LOCAL0 {
-                        value = c - IMM_ZERO
+                    if c >= vm_imm0 and c < vm_local0 {
+                        value = c - vm_imm_zero
                     } else {
                         pilot mut v = c
-                        if c >= LOCAL0 { v = fbase + c - LOCAL0 }
-                        if vs_t(v) == T_INT { value = vs_i(v) }
+                        if c >= vm_local0 { v = fbase + c - vm_local0 }
+                        if vs_t(v) == vm_t_int { value = vs_i(v) }
                     }
                     if value >= 0 and value < FRAME_PALETTE_MAX {
                         hit = true
                         pixels_write(xa, xb, value)
                     }
                 }
-                if c != 0 and ta == T_MAP and key_ok(tb) {
-                    if c >= IMM0 and c < LOCAL0 {
+                if c != 0 and ta == vm_t_map and key_ok(tb) {
+                    if c >= vm_imm0 and c < vm_local0 {
                         hit = true
-                        map_set(xa, tb, xb, 0.0, T_INT, c - IMM_ZERO, 0.0)
+                        map_set(xa, tb, xb, 0.0, vm_t_int, c - vm_imm_zero, 0.0)
                     } else {
                         pilot mut v = c
-                        if c >= LOCAL0 { v = fbase + c - LOCAL0 }
+                        if c >= vm_local0 { v = fbase + c - vm_local0 }
                         pilot tv = vs_t(v)
-                        if tv != T_UNDEF {
+                        if tv != vm_t_undef {
                             hit = true
                             map_set(xa, tb, xb, 0.0, tv, vs_i(v), vs_f(v))
                         }
@@ -6216,7 +6253,7 @@ task vm_loop() -> int {
                 -- F_GET_FIELD: b is the field's name; the next int caches
                 -- type * 65536 + field + 1
                 pilot mut fi = 0 - 1
-                if ta == T_INST or ta == T_VAR {
+                if ta == vm_t_inst or ta == vm_t_var {
                     pilot ty = ob_a(xa)
                     pilot seen = code(pc)
                     if seen >> 16 == ty and seen != 0 {
@@ -6231,7 +6268,7 @@ task vm_loop() -> int {
                     pilot q = ob_start(xa) + fi
                     tr = ar_t(q)
                     xr = ar_i(q)
-                    if tr == T_NUM { nr = ar_f(q) }
+                    if tr == vm_t_num { nr = ar_f(q) }
                 } else {
                     if unfuse(a, 0, depth) { get_field_op(b) }
                 }
@@ -6240,7 +6277,7 @@ task vm_loop() -> int {
                 -- F_SET_FIELD: a.c = b, with the same cache
                 pilot name = w >> 44
                 pilot mut fi = 0 - 1
-                if (ta == T_INST or ta == T_VAR) and tb != T_UNDEF {
+                if (ta == vm_t_inst or ta == vm_t_var) and tb != vm_t_undef {
                     pilot ty = ob_a(xa)
                     pilot seen = code(pc)
                     if seen >> 16 == ty and seen != 0 {
@@ -6261,7 +6298,7 @@ task vm_loop() -> int {
             }
             121 -> {
                 -- F_PUSH
-                if ta == T_UNDEF {
+                if ta == vm_t_undef {
                     push_operand(a)
                 } else {
                     vs_t_set(sp, ta)
@@ -6271,7 +6308,7 @@ task vm_loop() -> int {
             }
             122 -> {
                 -- F_PUSH2
-                if ta == T_UNDEF {
+                if ta == vm_t_undef {
                     push_operand(a)
                 } else {
                     vs_t_set(sp, ta)
@@ -6284,8 +6321,8 @@ task vm_loop() -> int {
                 -- F_MOVE: a to c
                 pilot c = w >> 44
                 pilot mut q = c
-                if c >= LOCAL0 { q = fbase + c - LOCAL0 }
-                if ta == T_UNDEF {
+                if c >= vm_local0 { q = fbase + c - vm_local0 }
+                if ta == vm_t_undef {
                     push_operand(a)
                 } else {
                     vs_t_set(q, ta)
@@ -6294,11 +6331,11 @@ task vm_loop() -> int {
             }
             124 -> {
                 -- F_RETURN
-                if ta == T_UNDEF {
+                if ta == vm_t_undef {
                     push_operand(a)
                 } else {
                     if open_upv.length() > 0 { close_upvalues(fbase) }
-                    if fr_host(fp) == FR_NORMAL {
+                    if fr_host(fp) == vm_fr_normal {
                         pc = fr_pc(fp)
                         pilot q = fr_ret(fp)
                         fp -= 1
@@ -6314,7 +6351,7 @@ task vm_loop() -> int {
             }
             125 -> {
                 -- F_LOOP_LT
-                if ta == T_INT and tb == T_INT {
+                if ta == vm_t_int and tb == vm_t_int {
                     if xa < xb { pc += 1 } else { pc = code(pc) >> 8 }
                 } else {
                     loop_curse(a, b)
@@ -6322,7 +6359,7 @@ task vm_loop() -> int {
             }
             126 -> {
                 -- F_LOOP_LE
-                if ta == T_INT and tb == T_INT {
+                if ta == vm_t_int and tb == vm_t_int {
                     if xa <= xb { pc += 1 } else { pc = code(pc) >> 8 }
                 } else {
                     loop_curse(a, b)
@@ -6330,7 +6367,7 @@ task vm_loop() -> int {
             }
             127 -> {
                 -- F_NEXT_LT: a += 1, then the body again or on to the exit
-                if ta != T_INT or tb != T_INT {
+                if ta != vm_t_int or tb != vm_t_int {
                     loop_curse(a, b)
                 } else {
                     if xa < xb { vs_i_set(qa, xa + 1) }
@@ -6339,7 +6376,7 @@ task vm_loop() -> int {
             }
             128 -> {
                 -- F_NEXT_LE
-                if ta != T_INT or tb != T_INT {
+                if ta != vm_t_int or tb != vm_t_int {
                     loop_curse(a, b)
                 } else if xa < xb {
                     vs_i_set(qa, xa + 1)
@@ -6350,7 +6387,7 @@ task vm_loop() -> int {
             }
             129 -> {
                 -- F_ITER: pushes the next element, or jumps out
-                if ta == T_LIST {
+                if ta == vm_t_list {
                     if xb < ob_len(xa) {
                         pilot q = ob_start(xa) + xb
                         vs_i_set(qb, xb + 1)
@@ -6379,10 +6416,10 @@ task vm_loop() -> int {
             } else {
                 -- skips the F_MOVE that would take the slow path's result
                 pc += 1
-                if c >= LOCAL0 { q = fbase + c - LOCAL0 }
+                if c >= vm_local0 { q = fbase + c - vm_local0 }
             }
             vs_t_set(q, tr)
-            if tr == T_NUM { vs_f_set(q, nr) } else { vs_i_set(q, xr) }
+            if tr == vm_t_num { vs_f_set(q, nr) } else { vs_i_set(q, xr) }
         }
     }
     give back vm_status
