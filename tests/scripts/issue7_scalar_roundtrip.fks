@@ -1,0 +1,31 @@
+pilot w = "Aé😀中e\u{301}"
+say w.length()
+say w.byte_length()
+say w.code_at(0)
+say w.code_at(1)
+say w.code_at(2)
+say w.code_at(3)
+say w.code_at(4)
+say w.code_at(5)
+say w.byte_at(1)
+say 65.to_char() == "A"
+say 233.to_char() == "é"
+say 128512.to_char() == "😀"
+for each cp in [1, 127, 128, 2047, 2048, 55295, 57344, 65535, 65536, 1114111] {
+    assert(cp.to_char().length() == 1, "scalar length")
+    assert(cp.to_char().code_at(0) == cp, "scalar roundtrip")
+}
+say 1114111.to_char() == "\u{10FFFF}"
+--> 6
+--> 13
+--> 65
+--> 233
+--> 128512
+--> 20013
+--> 101
+--> 769
+--> 195
+--> true
+--> true
+--> true
+--> true

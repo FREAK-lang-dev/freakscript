@@ -9,7 +9,7 @@
 -- closures and upvalues are objects: a row in the object table whose block
 -- of slots lives in one shared arena.
 
-use self::lex::{lex_source, lex_count, lex_kind, lex_text, lex_int, lex_num, lex_line, lex_nl, lex_error, lex_error_line, lex_reset}
+use self::lex::{lex_source, lex_count, lex_kind, lex_text, lex_int, lex_num, lex_line, lex_nl, lex_error, lex_error_line, lex_reset, utf8_is_scalar}
 
 -- ── value tags ────────────────────────────────────────────────────────────
 fixed pilot T_NOBODY = 0
@@ -249,6 +249,37 @@ task utf8_width(w: word, i: int) -> int {
     if b >= 224 { give back 3 }
     if b >= 192 { give back 2 }
     give back 1
+}
+
+-- Decode one strict UTF-8 scalar, or -1 on malformed input. Unlike byte_at,
+-- this checks lead/continuation bytes, overlong encodings and surrogate values.
+task utf8_scalar_at(w: word, off: int) -> int {
+    pilot b = w.byte_at(off)
+    if b < 128 { give back b }
+    pilot mut width = 0
+    pilot mut cp = 0
+    pilot mut minimum = 0
+    if b >= 194 and b <= 223 {
+        width = 2
+        cp = b - 192
+        minimum = 128
+    } else if b >= 224 and b <= 239 {
+        width = 3
+        cp = b - 224
+        minimum = 2048
+    } else if b >= 240 and b <= 244 {
+        width = 4
+        cp = b - 240
+        minimum = 65536
+    } else { give back 0 - 1 }
+    if width > w.byte_length() - off { give back 0 - 1 }
+    for each j in 1..width {
+        pilot c = w.byte_at(off + j)
+        if c < 128 or c > 191 { give back 0 - 1 }
+        cp = cp * 64 + c - 128
+    }
+    if cp < minimum or not utf8_is_scalar(cp) { give back 0 - 1 }
+    give back cp
 }
 
 task word_bytes(w: word, a: int, len: int) -> word {
@@ -501,6 +532,7 @@ pilot mut vm_status = 0
 pilot mut vm_error: word = ""
 pilot mut vm_error_line = 0
 pilot mut vm_error_file: word = ""
+pilot mut vm_error_unit = 0 - 1
 pilot mut steps_left = 0
 pilot mut budget_steps = 0
 pilot mut budget_depth = 10000
@@ -530,8 +562,9 @@ task code_sync() -> void {
 }
 pilot mut cd_file: List<int> = []
 
--- file names of loaded scripts (by index)
+-- Names and exact input bytes of compiled units (by bytecode file index).
 pilot mut sf_name: List<word> = []
+pilot mut sf_source: List<word> = []
 
 task curse(msg: word) -> void {
     if vm_status == FKS_CURSED { give back }
@@ -539,10 +572,16 @@ task curse(msg: word) -> void {
     vm_error = msg
     pilot mut at = pc - 1
     if at < 0 { at = 0 }
+    vm_error_line = 0
+    vm_error_file = ""
+    vm_error_unit = 0 - 1
     if at < cd_line.length() {
         vm_error_line = cd_line[at]
         pilot f = cd_file[at]
-        if f >= 0 and f < sf_name.length() { vm_error_file = sf_name[f] }
+        if f >= 0 and f < sf_name.length() {
+            vm_error_file = sf_name[f]
+            vm_error_unit = f
+        }
     }
 }
 
@@ -2153,7 +2192,7 @@ task name_ref(allow_assign: bool) -> void {
             emit2(OP_GET_STATIC, ty, member)
             give back
         }
-        pilot ns = nm_ns[name]
+        pilot ns = module_alias(name)
         if ns >= 0 {
             advance()
             if tkind(0) != TK_NAME_ {
@@ -2426,7 +2465,16 @@ task compile_function(kind: int, name: int, copy_mode: bool) -> int {
     }
     -- body
     if accept_p("=>") {
+        pilot map_body = c_ok() and kind == FN_CLOSURE and at_p("{")
         sub_expr(P_PIPE)
+        -- After =>, braces introduce a map expression, never a statement
+        -- block. Preserve its error and point out the alternate closure form.
+        if map_body and not c_ok() {
+            pilot hint = " Hint: if you meant a closure block, omit '=>': |x| \{ ... \}."
+            if not c_err.ends_with(hint) and (c_err.starts_with("expected ':' between a map key and its value") or c_err.ends_with("is a keyword and cannot be used as a value here")) {
+                c_err = c_err + hint
+            }
+        }
         emit_return_path()
     } else if kind == FN_CLOSURE and not at_p("{") {
         -- |x| expr
@@ -3883,10 +3931,14 @@ task use_stmt() -> void {
                 break
             }
         }
+        if path == "" {
+            c_fail("expected a module name after self::")
+            give back
+        }
         pilot mi = module_index(path)
         emit1(OP_USE, mi)
-        pilot ns = ns_new(last, "")
-        mod_ns[mi] = ns
+        pilot ns = mod_ns[mi]
+        bind_module_alias(name_id(last), ns)
         for each q in 0..picks.length() {
             emit2(OP_GET_NS, ns, picks[q])
             bind_name(picks[q])
@@ -3900,6 +3952,8 @@ task use_stmt() -> void {
 task bind_name(name: int) -> void {
     pilot global_ctx = cf_kind[fdepth] == FN_SCRIPT and cf_scope[fdepth] == 0
     if global_ctx {
+        -- Imported bindings belong to the importing module, not the main script.
+        if c_module >= 0 and not c_importnames.contains(name) { c_importnames.push(name) }
         emit1(OP_SET_GLOBAL, top_slot(name))
     } else {
         add_local(name)
@@ -3909,19 +3963,70 @@ task bind_name(name: int) -> void {
 -- modules loaded with use self::...: path, namespace, state
 -- mod_state: 0 = not loaded, 1 = loading, 2 = loaded
 pilot mut mod_path: List<word> = []
+pilot mut mod_root: List<word> = []
 pilot mut mod_ns: List<int> = []
 pilot mut mod_state: List<int> = []
 pilot mut mod_entry: List<int> = []
 
-task module_index(path: word) -> int {
-    for each q in 0..mod_path.length() {
-        if mod_path[q] == path { give back q }
+-- Main receives the base directory through fks_set_module_root. Nested
+-- units retain that base and resolve self:: relative to their logical path.
+pilot mut c_module = 0 - 1
+pilot mut c_module_root: word = ""
+pilot mut c_importnames: List<int> = []
+pilot mut alias_unit: List<int> = []
+pilot mut alias_root: List<word> = []
+pilot mut alias_name: List<int> = []
+pilot mut alias_ns: List<int> = []
+
+task module_alias(name: int) -> int {
+    for each q in 0..alias_name.length() {
+        if alias_unit[q] == c_module and alias_root[q] == c_module_root and alias_name[q] == name {
+            give back alias_ns[q]
+        }
     }
-    mod_path.push(path)
-    mod_ns.push(0 - 1)
+    give back nm_ns[name]
+}
+
+task bind_module_alias(name: int, ns: int) -> void {
+    for each q in 0..alias_name.length() {
+        if alias_unit[q] == c_module and alias_root[q] == c_module_root and alias_name[q] == name {
+            alias_ns[q] = ns
+            give back
+        }
+    }
+    alias_unit.push(c_module)
+    alias_root.push(c_module_root)
+    alias_name.push(name)
+    alias_ns.push(ns)
+}
+
+task module_index(path: word) -> int {
+    pilot mut resolved = path
+    if c_module >= 0 {
+        pilot parent = mod_path[c_module]
+        pilot mut k = parent.byte_length() - 1
+        repeat while k >= 0 {
+            if parent.byte_at(k) == 47 {
+                resolved = parent.substring(0, k + 1) + path
+                break
+            }
+            k -= 1
+        }
+    }
+    for each q in 0..mod_path.length() {
+        if mod_root[q] == c_module_root and mod_path[q] == resolved { give back q }
+    }
+    pilot mi = mod_path.length()
+    mod_path.push(resolved)
+    mod_root.push(c_module_root)
+    -- Display a logical path in diagnostics, but allocate a fresh namespace
+    -- for each root/path identity rather than interning its display name.
+    ns_name.push("self::" + resolved.replace("/", "::"))
+    ns_cap.push("")
+    mod_ns.push(ns_name.length() - 1)
     mod_state.push(0)
     mod_entry.push(0 - 1)
-    give back mod_path.length() - 1
+    give back mi
 }
 
 -- ════════════════════════════════════════════════════════════════════════
@@ -6688,7 +6793,7 @@ pilot mut c_modnames: List<int> = []
 
 -- the global slot of a top-level name, honouring a module prefix
 task top_slot(name: int) -> int {
-    if c_prefix != "" and c_modnames.contains(name) {
+    if c_prefix != "" and (c_modnames.contains(name) or c_importnames.contains(name)) {
         give back global_slot(name_id(c_prefix + nm_text[name]))
     }
     give back global_slot(name)
@@ -6829,6 +6934,7 @@ task compile_unit(file: word, source: word, is_main: bool) -> int {
     lex_reset()
     pilot first = lex_source(source)
     sf_name.push(file)
+    sf_source.push(source)
     c_file = sf_name.length() - 1
     if first < 0 {
         c_err = lex_error()
@@ -6872,11 +6978,13 @@ task compile_unit(file: word, source: word, is_main: bool) -> int {
         if ar == 1 { emit1(OP_GET_GLOBAL, global_slot(N_ARGS)) }
         if ar > 1 { c_fail("main takes no parameters or one (the args)") }
         emit1(OP_CALL, ar)
-        emit(OP_HALT)
     } else {
         emit(OP_NOBODY)
-        emit(OP_HALT)
     }
+    -- The script/module frame is itself a scope. Keep its result while
+    -- running the top-level deferred blocks, just as on explicit give back.
+    if c_ok() { emit_eventually(0 - 1, true) }
+    emit(OP_HALT)
     repeat while lc_name.length() > cf_lbase[fdepth] { drop_local() }
     cf_proto.pop()
     cf_scope.pop()
@@ -6927,7 +7035,7 @@ task use_module(mi: int) -> void {
         vm_status = FKS_HOST
         give back
     }
-    pilot path = module_file(mod_path[mi])
+    pilot path = module_file(mi)
     pilot r = fs::read_checked(path)
     pilot mut code = ""
     pilot mut why = ""
@@ -6942,16 +7050,21 @@ task use_module(mi: int) -> void {
     start_module(mi, code)
 }
 
-task module_file(path: word) -> word {
-    if module_root == "" { give back path + ".fks" }
-    give back module_root + "/" + path + ".fks"
+task module_file(mi: int) -> word {
+    if mod_root[mi] == "" { give back mod_path[mi] + ".fks" }
+    give back mod_root[mi] + "/" + mod_path[mi] + ".fks"
 }
 
 -- compiles a module's source and runs its top level as a frame
 task start_module(mi: int, source: word) -> void {
     pilot ns = mod_ns[mi]
     pilot saved_prefix = c_prefix
-    c_prefix = mod_path[mi] + "::"
+    pilot saved_module = c_module
+    pilot saved_root = c_module_root
+    c_module = mi
+    c_module_root = mod_root[mi]
+    c_importnames.clear()
+    c_prefix = "self::" + mi.to_word() + "::"
     copy_tokens_for_names(source)
     pilot entry = compile_unit(mod_path[mi] + ".fks", source, false)
     -- a module that failed to compile publishes nothing
@@ -6962,9 +7075,15 @@ task start_module(mi: int, source: word) -> void {
         }
     }
     c_prefix = saved_prefix
+    c_module = saved_module
+    c_module_root = saved_root
+    c_importnames.clear()
     c_modnames.clear()
     if entry < 0 {
         curse("module {mod_path[mi]} failed to load: {c_err} (line {c_err_line})")
+        vm_error_file = sf_name[c_file]
+        vm_error_unit = c_file
+        vm_error_line = c_err_line
         give back
     }
     mod_state[mi] = 1
@@ -7222,6 +7341,7 @@ task std_install() -> void {
     def_method(T_INT, "clamp", 105, 3)
     def_method(T_INT, "pow", 106, 2)
     def_method(T_INT, "to_int", 107, 1)
+    def_method(T_INT, "to_char", 108, 1)
     -- num
     def_method(T_NUM, "to_int", 200, 1)
     def_method(T_NUM, "to_word", 201, 1)
@@ -7269,6 +7389,7 @@ task std_install() -> void {
     def_method(T_WORD, "char_at", 323, 2)
     def_method(T_WORD, "is_empty", 324, 1)
     def_method(T_WORD, "to_word", 325, 1)
+    def_method(T_WORD, "code_at", 326, 2)
     def_method(T_WORD, "to_upper", 302, 1)
     def_method(T_WORD, "to_lower", 303, 1)
     -- list
@@ -7584,6 +7705,26 @@ task nat_number(code: int) -> void {
             }
         }
         107 -> { ret_int(i) }
+        108 -> {
+            if not utf8_is_scalar(i) {
+                curse("to_char requires a Unicode scalar value")
+                give back
+            }
+            if i == 0 {
+                curse("U+0000 is not supported in a word")
+                give back
+            }
+            pilot mut b = ByteBuffer::with_capacity(4)
+            utf8_put(b, i)
+            pilot w = b.to_word()
+            pilot good = b.status() == 0
+            b.release()
+            if not good {
+                curse("to_char could not construct a word")
+                give back
+            }
+            ret_word(w)
+        }
         200 -> {
             if not num_to_int_ok(f) {
                 curse("{f} doesn't fit in an int")
@@ -7962,6 +8103,34 @@ task nat_word(code: int) -> void {
         }
         324 -> { ret_bool(w == "") }
         325 -> { ret_v(T_WORD, at_i(0), 0.0) }
+        326 -> {
+            if not need_t("code_at", 1, T_INT, "an int") { give back }
+            pilot k = at_i(1)
+            if k < 0 {
+                index_curse(k, utf8_len(w), "word")
+                give back
+            }
+            pilot mut off = 0
+            pilot mut ci = 0
+            repeat while off < w.byte_length() {
+                pilot cp = utf8_scalar_at(w, off)
+                if cp < 0 {
+                    curse("code_at encountered invalid UTF-8")
+                    give back
+                }
+                if cp == 0 {
+                    curse("U+0000 is not supported in a word")
+                    give back
+                }
+                if ci == k {
+                    ret_int(cp)
+                    give back
+                }
+                off += utf8_width(w, off)
+                ci += 1
+            }
+            index_curse(k, ci, "word")
+        }
         _ -> { curse("internal: bad native {code}") }
     }
 }
@@ -8789,6 +8958,59 @@ task nat_gfx_blit() -> void {
 -- ── fs, process ──────────────────────────────────────────────────────────
 pilot mut script_args: List<word> = []
 
+-- process::run retains shell command syntax, but uses one checked child
+-- execution so a failed command can never be reported as ok. The capture
+-- cap is per stream (16 MiB), and zero deadline preserves the blocking
+-- command's previous lifetime semantics. Commands require the process grant.
+fixed pilot SCRIPT_COMMAND_EXITED = 2
+fixed pilot SCRIPT_COMMAND_CAPTURE_LIMIT = 16777216
+
+task script_command(cmd: word) -> void {
+    pilot mut shell = "/bin/sh"
+    if process::platform_is_windows() {
+        shell = process::env("COMSPEC")
+        if shell == "" { shell = "cmd.exe" }
+    }
+    pilot ticket = process::command_new(shell)
+    if process::platform_is_windows() {
+        process::command_arg(ticket, "/D")
+        process::command_arg(ticket, "/S")
+        process::command_arg(ticket, "/C")
+    } else {
+        process::command_arg(ticket, "-c")
+    }
+    process::command_arg(ticket, cmd)
+    pilot status = process::command_run(ticket, 0, SCRIPT_COMMAND_CAPTURE_LIMIT, SCRIPT_COMMAND_CAPTURE_LIMIT)
+    if status != SCRIPT_COMMAND_EXITED {
+        pilot detail = process::command_error(ticket)
+        process::command_release(ticket)
+        ret_err_word("command failed (status {status}): " + detail)
+        give back
+    }
+    pilot exit_code = process::command_exit_code(ticket)
+    if exit_code != 0 {
+        -- stderr may not be valid FREAK text. Do not let a failed binary or
+        -- locale-encoded diagnostic terminate the whole scripting process.
+        pilot err_bytes = process::command_stderr_bytes(ticket)
+        process::command_release(ticket)
+        pilot detail = err_bytes.to_word()
+        pilot mut message = "command exited with code {exit_code}"
+        if err_bytes.status() == 0 and err_bytes.length() == detail.byte_length() and detail != "" {
+            message = message + ": " + detail.trim()
+        }
+        err_bytes.release()
+        ret_err_word(message)
+        give back
+    }
+    pilot bytes = process::command_stdout_bytes(ticket)
+    process::command_release(ticket)
+    pilot output = bytes.to_word()
+    pilot valid = bytes.status() == 0 and bytes.length() == output.byte_length()
+    bytes.release()
+    if not valid { ret_err_word("command stdout is not NUL-free UTF-8") give back }
+    ret_ok(T_WORD, str_new(output), 0.0)
+}
+
 task nat_io(code: int) -> void {
     if code < 1200 {
         if not need_t("fs", 0, T_WORD, "a path") { give back }
@@ -8846,8 +9068,7 @@ task nat_io(code: int) -> void {
         }
         1203 -> {
             if not need_t("process::run", 0, T_WORD, "a word") { give back }
-            pilot out = process::exec_capture(at_word(0))
-            ret_ok(T_WORD, str_new(out), 0.0)
+            script_command(at_word(0))
         }
         _ -> { curse("internal: bad native {code}") }
     }
@@ -8950,18 +9171,26 @@ task jp_string() -> word {
             else if e == 102 { b.write_byte(12) }
             else if e == 117 {
                 pilot mut cp = jp_hex4()
-                if cp >= 55296 and cp <= 56319 and jp_lit("\\u") {
-                    pilot lo = jp_hex4()
-                    cp = 65536 + (cp - 55296) * 1024 + (lo - 56320)
+                if cp >= 55296 and cp <= 56319 {
+                    if not jp_lit("\\u") { jp_fail("unpaired high surrogate") }
+                    else {
+                        pilot lo = jp_hex4()
+                        if lo < 56320 or lo > 57343 { jp_fail("invalid low surrogate") }
+                        else { cp = 65536 + (cp - 55296) * 1024 + (lo - 56320) }
+                    }
                 }
-                utf8_put(b, cp)
+                if not utf8_is_scalar(cp) { jp_fail("Unicode escape is not a scalar value") }
+                if cp == 0 { jp_fail("U+0000 is not supported in a word") }
+                if jp_err == "" { utf8_put(b, cp) }
             } else { jp_fail("bad escape") }
         } else {
-            b.write_byte(c)
+            if c < 32 { jp_fail("unescaped control character in JSON string") }
+            else { b.write_byte(c) }
             jp_pos += 1
         }
     }
     pilot w = b.to_word()
+    if b.status() != 0 { jp_fail("string contains invalid UTF-8 or U+0000") }
     b.release()
     give back w
 }
@@ -9240,6 +9469,7 @@ task nat_json(code: int) -> void {
 pilot mut api_error: word = ""
 pilot mut api_error_line = 0
 pilot mut api_error_file: word = ""
+pilot mut api_error_unit = 0 - 1
 pilot mut api_entry = 0 - 1
 pilot mut api_ready = false
 pilot mut api_warnings: List<word> = []
@@ -9279,6 +9509,10 @@ task fks_reset_state() -> void {
     vm_error = ""
     vm_error_line = 0
     vm_error_file = ""
+    vm_error_unit = 0 - 1
+    api_error_line = 0
+    api_error_file = ""
+    api_error_unit = 0 - 1
     budget_steps = 0
     budget_depth = 10000
     budget_cells = 0
@@ -9287,6 +9521,7 @@ task fks_reset_state() -> void {
     cd_line.clear()
     cd_file.clear()
     sf_name.clear()
+    sf_source.clear()
     k_t.clear()
     k_i.clear()
     k_f.clear()
@@ -9333,6 +9568,7 @@ task fks_reset_state() -> void {
     gc_fixed_names.clear()
     gc_type_of.clear()
     mod_path.clear()
+    mod_root.clear()
     mod_ns.clear()
     mod_state.clear()
     mod_entry.clear()
@@ -9340,6 +9576,13 @@ task fks_reset_state() -> void {
     out_buf.clear()
     out_pending = ""
     c_prefix = ""
+    c_module = 0 - 1
+    c_module_root = ""
+    c_importnames.clear()
+    alias_unit.clear()
+    alias_root.clear()
+    alias_name.clear()
+    alias_ns.clear()
     c_modnames.clear()
     lc_name.clear()
     lc_depth.clear()
@@ -9490,18 +9733,22 @@ task set_error_from_compile(file: word) -> void {
     api_error = c_err
     api_error_line = c_err_line
     api_error_file = file
+    api_error_unit = c_file
 }
 
 task set_error_from_vm() -> void {
     api_error = vm_error
     api_error_line = vm_error_line
     api_error_file = vm_error_file
+    api_error_unit = vm_error_unit
 }
 
 -- compiles a script; false + fks_error() on a load error
 task fks_load(name: word, source: word) -> bool {
     ensure_ready()
     c_warnings.clear()
+    c_module = 0 - 1
+    c_module_root = module_root
     pilot entry = compile_unit(name, source, true)
     for each k in 0..c_warnings.length() { api_warnings.push(c_warnings[k]) }
     if entry < 0 {
@@ -9880,6 +10127,16 @@ task fks_flush() -> void { flush_output() }
 task fks_error() -> word { give back api_error }
 task fks_error_line() -> int { give back api_error_line }
 task fks_error_file() -> word { give back api_error_file }
+
+-- The source is captured at compilation, including host-provided modules.
+-- Never reopen a mutable path (the file may have changed or disappeared).
+task fks_error_source_line() -> word {
+    if api_error_unit < 0 or api_error_unit >= sf_source.length() or api_error_line < 1 { give back "" }
+    pilot lines = sf_source[api_error_unit].split("\n")
+    if api_error_line > lines.length() { give back "" }
+    pilot line: word = lines[api_error_line - 1]
+    give back line.replace("\r", "")
+}
 
 -- load warnings (foreshadow at top level, many miracles), then cleared
 task fks_warning_count() -> int { give back api_warnings.length() }

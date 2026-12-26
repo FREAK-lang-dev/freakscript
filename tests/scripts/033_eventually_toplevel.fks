@@ -1,0 +1,15 @@
+eventually { say "bye" }
+say "hi"
+pilot mut ready = false
+eventually if ready { say "ready" }
+eventually if not ready { say "wrong" }
+ready = true
+{
+    eventually { say "inner" }
+    say "body"
+}
+--> hi
+--> body
+--> inner
+--> ready
+--> bye

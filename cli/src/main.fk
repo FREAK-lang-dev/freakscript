@@ -5,7 +5,7 @@
 --   fks check script.fks     compiles only
 --   fks -e "say 1 + 1"       runs a snippet
 --   fks version | help
-use freakscript::{fks_reset, fks_load, fks_run, fks_error, fks_error_line, fks_error_file, fks_grant_all, fks_set_module_root, fks_add_arg, fks_result_type, fks_result_int, fks_flush, fks_warning_count, fks_warning, fks_clear_warnings}
+use freakscript::{fks_reset, fks_load, fks_run, fks_error, fks_error_line, fks_error_file, fks_error_source_line, fks_grant_all, fks_set_module_root, fks_add_arg, fks_result_type, fks_result_int, fks_flush, fks_warning_count, fks_warning, fks_clear_warnings}
 
 fixed pilot FKS_VERSION = "0.1.0"
 
@@ -55,21 +55,14 @@ task dir_of(path: word) -> word {
     give back "."
 }
 
-task source_line(source: word, line: int) -> word {
-    pilot lines = source.split("\n")
-    if line < 1 or line > lines.length() { give back "" }
-    pilot l: word = lines[line - 1]
-    give back l.replace("\r", "")
-}
-
 -- prints a curse or load error in the bible's format (§17)
-task report(kind: word, source: word) -> void {
+task report(kind: word) -> void {
     fks_flush()
     say_err(kind + ": " + fks_error())
     pilot line = fks_error_line()
     if line > 0 {
         say_err(" --> " + fks_error_file() + ":" + line.to_word())
-        pilot text = source_line(source, line)
+        pilot text = fks_error_source_line()
         if text != "" {
             pilot num_w = line.to_word()
             pilot pad = " ".repeated(num_w.byte_length())
@@ -93,14 +86,14 @@ task run_source(name: word, source: word, root: word) -> int {
     fks_set_module_root(root)
     if not fks_load(name, source) {
         show_warnings()
-        report("load error", source)
+        report("load error")
         give back 1
     }
     show_warnings()
     pilot st = fks_run()
     fks_flush()
     if st == 2 {
-        report("cursed", source)
+        report("cursed")
         give back 1
     }
     if st != 0 {
@@ -114,7 +107,7 @@ task run_source(name: word, source: word, root: word) -> int {
 task check_source(name: word, source: word) -> int {
     fks_reset()
     if not fks_load(name, source) {
-        report("load error", source)
+        report("load error")
         give back 1
     }
     show_warnings()
@@ -180,12 +173,12 @@ task repl() -> void {
         }
         show_warnings()
         if not loaded {
-            report("load error", source)
+            report("load error")
             continue
         }
         pilot st = fks_run()
         fks_flush()
-        if st == 2 { report("cursed", source) }
+        if st == 2 { report("cursed") }
     }
 }
 

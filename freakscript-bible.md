@@ -111,8 +111,10 @@ Contextual (identifiers elsewhere): `with`, `step`, `as`, `to`.
   an `int`.
 - Numbers: `3.14`, `1.0e9`, `2.5e-3`. A literal with `.` or an exponent is a
   `num`.
-- Words: `"text"` with escapes `\n \t \r \0 \\ \" \{ \}` and `\u{1F525}`.
-  `{expr}` inside a word interpolates any expression (§5.6).
+- Words: `"text"` with escapes `\n \t \r \\ \" \{ \}` and `\u{1F525}`.
+  `{expr}` inside a word interpolates any expression (§5.6). Unicode escapes
+  must name a scalar value. U+0000 (including `\0` and `\u{0}`) is not
+  supported by the current word conversion contract and is a load error.
 - Lists `[1, 2, 3]`, maps `{"k": v}`, tuples `(a, b)`, the empty tuple `()`.
   A trailing comma is allowed in all of them.
 
@@ -460,7 +462,7 @@ annotation). A curse unwinds the whole script; there is no `try`/`catch`.
 |---|---|
 | `foreshadow pilot x = v` / `payoff x` | if a foreshadowed binding leaves scope without `payoff`, the script prints a warning to stderr at that point: `Chekhov's gun was never fired: x` |
 | `deus_ex_machina "monologue" { }` | runs the block. A monologue under 20 words fails to load: `A miracle needs at least 20 words of setup.` More than 3 miracles in one file warns, more than 10 fails to load |
-| `eventually { }` | runs when the enclosing block exits (normally, or by `give back`, `break`, `continue`), last registered first. `eventually if cond { }` checks `cond` at exit |
+| `eventually { }` | runs when the enclosing block exits (normally, or by `give back`, `break`, `continue`), last registered first. `eventually if cond { }` checks `cond` at exit. At top level, deferred blocks run on normal script exit (after `main`, if present) or before a module finishes loading. They do not run on a curse. |
 | `isekai { } bringing back { a, b }` | runs the block in a fresh scope; only the listed bindings come back out |
 | `knowing this will hurt, f()` / `sadly f()` / `for science, f()` | plain calls (prefixes are recorded for `fks audit`, 🔜) |
 | annotations `@protagonist`, `@nakige`, ... | accepted and ignored |
@@ -478,7 +480,10 @@ annotation). A curse unwinds the whole script; there is no `try`/`catch`.
 - `use self::helpers` loads `helpers.fks` from the directory of the current
   file, runs its top level once, and binds the namespace `helpers`.
   `use self::helpers::{greet}` binds `greet`. `use self::sub::thing` loads
-  `sub/thing.fks`. Every top-level task, shape, variant, doctrine and
+  `sub/thing.fks`. Nested modules resolve their own `self::` paths from
+  their directory; modules from different directories remain distinct.
+  Namespace aliases belong to the importing module (or the main script).
+  Every top-level task, shape, variant, doctrine and
   binding of a module is visible to the importer. A load cycle is a curse.
   In v0.1 a module loads when its `use` runs, after the importer was
   compiled, so the importer reaches a module's shapes and variants through
@@ -535,7 +540,8 @@ outputs must match (`tests/common_check.sh path/to/fks`).
 ### 13.2 Methods
 
 - **int**: `to_num`, `to_word`, `abs`, `min(o)`, `max(o)`, `clamp(lo, hi)`,
-  `pow(e)`.
+  `pow(e)`, `to_char() -> word` (Unicode scalar, curse if out of range,
+  a surrogate, or U+0000 which is unsupported).
 - **num**: `to_int` (truncates), `to_word`, `round`, `floor`, `ceil`, `abs`,
   `sqrt`, `min`, `max`, `clamp`, `pow`, `to_fixed(digits) -> word`,
   `is_nan`, `is_finite`.
@@ -545,7 +551,8 @@ outputs must match (`tests/common_check.sh path/to/fks`).
   `lines`, `chars`, `slice(a, b)` (characters), `repeat(n)`, `reverse`,
   `to_int -> int` (curse on bad text), `to_num`, `parse_int -> maybe<int>`,
   `parse_num -> maybe<num>`, `byte_at(i) -> int`, `char_at(i) -> word`,
-  `is_empty`.
+  `code_at(i) -> int` (Unicode scalar at zero-based character index, not
+  byte offset; curses on out-of-range indices or malformed UTF-8), `is_empty`.
 - **List**: `length`, `is_empty`, `push`, `pop -> maybe`, `insert(i, v)`,
   `remove_at(i) -> value`, `get(i) -> maybe`, `first`, `last` (maybe),
   `contains`, `index_of -> maybe<int>`, `map(f)`, `filter(f)`,
@@ -571,13 +578,24 @@ outputs must match (`tests/common_check.sh path/to/fks`).
   `monotonic_ms() -> int` (elapsed-time clocks, distinct from wall-clock
   `now_ms()`; time capability required).
 - `json::` `parse(w) -> result<value, word>`, `stringify(v) -> word`
-  (`pretty(v)` with indentation). Objects become maps.
+  (`pretty(v)` with indentation). Objects become maps. Because words cannot
+  preserve U+0000 through the current byte-buffer conversion, any JSON string
+  or key containing it produces `err` (never an empty word). Invalid Unicode
+  escapes, unpaired surrogates and unescaped control characters also produce
+  `err`.
 - `fs::` (host capability `fs`) `read(path) -> result<word, word>`,
   `write(path, w) -> result<void, word>`, `append`, `exists -> bool`,
   `list(dir) -> result<List<word>, word>`, `delete`.
 - `process::` (host capability `process`) `args() -> List<word>`,
   `env(name) -> maybe<word>`, `exit(code)`,
-  `run(cmd) -> result<word, word>` (captures stdout).
+  `run(cmd) -> result<word, word>` runs one shell command, returning its
+  NUL-free UTF-8 stdout on exit code zero; nonzero exit, spawn failure,
+  invalid output or capture overflow returns `err` (with exit code and
+  valid stderr diagnostics when available). Captures are bounded to 16 MiB
+  per stream; no automatic deadline. On Unix this uses /bin/sh -c;
+  on Windows the COMSPEC shell is invoked using the command-ticket
+  argument convention (complex cmd.exe quoting still needs native
+  Windows conformance).
 
 The CLI host grants every capability. Embedded hosts grant none unless they
 say so; calling a namespace without its capability is a curse:
@@ -648,7 +666,10 @@ collects it instead: `fks_output() -> word`, `fks_clear_output()`.
 ### 14.4 Errors
 
 `fks_error()` is the curse or load error text, `fks_error_line()` its line,
-`fks_error_file()` its script name.
+`fks_error_file()` its script name. `fks_error_source_line()` returns the
+corresponding line from the exact source supplied at compilation (or an empty
+word if unavailable), including module compile errors and runtime curses.
+It never reads the filesystem again.
 
 ### 14.5 Snapshots (🔜 v0.2)
 
@@ -662,9 +683,14 @@ point. v0.1 keeps that invariant; the two tasks land in v0.2.
 
 ### 14.6 Modules from the host
 
-When a script runs `use self::x`, a host that called
+Set `fks_set_module_root(dir)` before `fks_load` to choose the main script's
+module base directory (the CLI sets it to the script directory). Nested
+module identities are logical root-and-path pairs; the loader does not
+coalesce filesystem aliases such as symlinks. When a script runs
+`use self::x`, a host that called
 `fks_host_modules(true)` gets `FKS_HOST` with `fks_host_name()` =
-`"use::x"`; it answers with `fks_return_word(source)` or
+`"use::x"`; a nested import from `sub/a` of `self::b` requests
+`"use::sub/b"`. The callback answers with `fks_return_word(source)` or
 `fks_return_nobody()` (not found). Without it, the CLI loader reads files.
 
 ---

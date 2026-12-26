@@ -1,0 +1,12 @@
+pilot f = |x| => {"key": x}
+say f(5)
+pilot empty = || => {}
+say empty()
+pilot block = |x| { say x }
+block(7)
+pilot nested = |x| => {"key": {"nested": x}}
+say nested(9)
+--> {"key": 5}
+--> {}
+--> 7
+--> {"key": {"nested": 9}}

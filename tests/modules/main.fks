@@ -1,5 +1,5 @@
-use self::helpers
-use self::helpers::{greet}
+use self::sub::helpers
+use self::sub::helpers::{greet}
 use self::sub::thing
 say greet("Yuuko")
 say helpers::greet("Marimo")

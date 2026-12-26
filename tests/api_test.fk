@@ -1,4 +1,4 @@
-use self::core::{fks_reset, fks_load, fks_run, fks_call, fks_resume, fks_error, fks_capture_output, fks_output, fks_clear_output, fks_host_task, fks_host_name, fks_arg_count, fks_arg_word, fks_return_bool, fks_return_word, fks_push_word, fks_push_int, fks_push_json, fks_result_word, fks_result_int, fks_result_json, fks_set_budget, fks_grant, fks_host_modules, fks_set_module_root, fks_global_json, fks_set_global_json, fks_collect, fks_heap_cells}
+use self::core::{fks_reset, fks_load, fks_run, fks_call, fks_resume, fks_error, fks_error_file, fks_error_line, fks_error_source_line, fks_capture_output, fks_output, fks_clear_output, fks_host_task, fks_host_name, fks_arg_count, fks_arg_word, fks_return_bool, fks_return_word, fks_push_word, fks_push_int, fks_push_json, fks_result_word, fks_result_int, fks_result_json, fks_set_budget, fks_grant, fks_host_modules, fks_set_module_root, fks_global_json, fks_set_global_json, fks_collect, fks_heap_cells}
 use std::test::{test_assert}
 
 task read(path: word) -> word {
@@ -62,9 +62,20 @@ task main() {
     st = fks_run()
     if st != 0 { say "module error: " + fks_error() }
     test_assert("modules run", st == 0)
-    pilot want = "helpers loaded\nhello Yuuko\nhello Marimo\n[hello Sumika]\n3\nBadge \{ rank: \"captain\" \}\n"
+    pilot want = "helpers loaded\nhelpers deferred\nhello Yuuko\nhello Marimo\n[hello Sumika]\n3\nBadge \{ rank: \"captain\" \}\n"
     if fks_output() != want { say fks_output() }
     test_assert("module output", fks_output() == want)
+
+    -- Cache identity includes the configured module root, even for equal paths.
+    fks_reset()
+    fks_capture_output(true)
+    fks_set_module_root("tests/modules")
+    test_assert("first module root loads", fks_load("first.fks", "use self::identity\nsay identity::marker()\n"))
+    test_assert("first root runs", fks_run() == 0)
+    fks_set_module_root("tests/modules/sub")
+    test_assert("second module root loads", fks_load("second.fks", "use self::identity\nsay identity::marker()\n"))
+    test_assert("second root runs", fks_run() == 0)
+    test_assert("different roots do not share cached modules", fks_output() == "root loaded\nroot\nsub loaded\nsub\n")
 
     -- modules from the host
     fks_reset()
@@ -77,6 +88,53 @@ task main() {
     st = fks_resume()
     if st != 0 { say "host module error: " + fks_error() }
     test_assert("host module runs", st == 0 and fks_output() == "42\n")
+
+    -- Different directories with the same basename must remain distinct.
+    fks_reset()
+    fks_capture_output(true)
+    fks_host_modules(true)
+    test_assert("nested host script loads", fks_load("root.fks", "use self::left::a::\{go\}\nuse self::right::a::\{other\}\nsay go()\nsay other()\n"))
+    st = fks_run()
+    test_assert("left module request", st == 1 and fks_host_name() == "use::left/a")
+    fks_return_word("use self::b\ntask go() => b::hi()\n")
+    st = fks_resume()
+    test_assert("left nested module request", st == 1 and fks_host_name() == "use::left/b")
+    fks_return_word("task hi() => \"left\"\n")
+    st = fks_resume()
+    test_assert("right module request", st == 1 and fks_host_name() == "use::right/a")
+    fks_return_word("use self::b\ntask other() => b::hi()\n")
+    st = fks_resume()
+    test_assert("right nested module request", st == 1 and fks_host_name() == "use::right/b")
+    fks_return_word("task hi() => \"right\"\n")
+    st = fks_resume()
+    test_assert("nested aliases stay independent", st == 0 and fks_output() == "left\nright\n")
+
+    -- Exact captured source, even if a later compile has the same file name.
+    fks_reset()
+    fks_host_modules(true)
+    test_assert("module error script loads", fks_load("root.fks", "use self::m::\{boom\}\n-- wrong source\nboom()\n"))
+    st = fks_run()
+    test_assert("module error script requests source", st == 1)
+    fks_return_word("task boom() \{\n    pilot a = 1\n    curse \"boom\"\n\}\n")
+    st = fks_resume()
+    test_assert("module curse location", st == 2 and fks_error_file() == "m.fks" and fks_error_line() == 3)
+    test_assert("module curse snippet", fks_error_source_line() == "    curse \"boom\"")
+
+    fks_reset()
+    fks_host_modules(true)
+    test_assert("module compile error script loads", fks_load("root.fks", "use self::m\n"))
+    st = fks_run()
+    fks_return_word("-- module\n\}\n")
+    st = fks_resume()
+    test_assert("module compile error location", st == 2 and fks_error_file() == "m.fks" and fks_error_line() == 2 and fks_error_source_line() == "\}")
+
+    fks_reset()
+    test_assert("same-name first script loads", fks_load("same.fks", "task old() \{\n    curse \"original\"\n\}\n"))
+    test_assert("same-name first script runs", fks_run() == 0)
+    test_assert("same-name later script loads", fks_load("same.fks", "-- new content\n-- not original\n"))
+    test_assert("same-name later script runs", fks_run() == 0)
+    st = fks_call("old", 0)
+    test_assert("first occurrence of identical script name uses original source", st == 2 and fks_error_source_line() == "    curse \"original\"")
 
     -- gc gives memory back
     fks_reset()

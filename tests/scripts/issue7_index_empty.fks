@@ -1,0 +1,2 @@
+say "".code_at(0)
+--! index 0 is out of range for a word of 0

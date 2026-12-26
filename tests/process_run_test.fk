@@ -1,0 +1,25 @@
+use self::core::{fks_reset, fks_grant, fks_load, fks_run, fks_capture_output, fks_output, fks_error}
+use std::test::{test_assert}
+
+task run(source: word) -> bool {
+    fks_reset()
+    fks_grant("process")
+    fks_capture_output(true)
+    give back fks_load("process.fks", source) and fks_run() == 0
+}
+
+task main() {
+    test_assert("empty success", run("say process::run(\"exit 0\").unwrap().byte_length()") and fks_output() == "0\n")
+    test_assert("nonzero result", run("say process::run(\"exit 3\").is_err()") and fks_output() == "true\n")
+    test_assert("missing command", run("say process::run(\"fks_command_does_not_exist_987654\").is_err()") and fks_output() == "true\n")
+    if not process::platform_is_windows() {
+        test_assert("quoted output and pipeline", run("say process::run(\"printf '%s' 'hello world' | cat\").unwrap()") and fks_output() == "hello world\n")
+        test_assert("stderr and exit", run("check result process::run(\"printf fault >&2; exit 7\") \{ ok(v) -> say false err(e) -> say e.contains(\"fault\") \}") and fks_output() == "true\n")
+        test_assert("binary output rejected", run("say process::run(\"printf 'a\\\\0b'\").is_err()") and fks_output() == "true\n")
+        test_assert("bad UTF8 rejected", run("say process::run(\"printf '\\\\377'\").is_err()") and fks_output() == "true\n")
+    }
+    fks_reset()
+    test_assert("process sealed load", fks_load("sealed.fks", "process::run(\"exit 0\")"))
+    test_assert("process sealed", fks_run() == 2 and fks_error().contains("did not grant process"))
+    fks_capture_output(false)
+}
