@@ -6277,6 +6277,189 @@ task scalar_reduction(target: int) -> void {
     -- At an arithmetic guard miss, pc still names the unchanged loop header.
 }
 
+-- A counted range loop whose only work is a native-method invocation and
+-- discarded result, with a copied per-iteration binding. Two producer shapes:
+-- push(receiver, direct value), or push(receiver), index OP invariant,
+-- with an ordinary one-argument invoke, both stack drops, and OP_INC_LOCAL.
+-- We do not infer native LIST_PUSH from the method name.
+task list_append_shape(target: int, back: int) -> bool {
+    pilot width = back - target
+    if width != 13 and width != 14 { give back false }
+    pilot header = cd[target]
+    pilot op = header & 255
+    if (op != F_LOOP_LT and op != F_LOOP_LE) or packed_c(header) != 0 { give back false }
+    pilot index = packed_a(header)
+    pilot bound = packed_b(header)
+    if index < LOCAL0 or bound < LOCAL0 or index == bound { give back false }
+    if cd[target + 1] != (F_JUMP_IF_FALSE | ((back + 1) << 8)) { give back false }
+    if cd[target + 2] != (F_PUSH | (index << 8)) { give back false }
+    pilot first = cd[target + 3]
+    if packed_c(first) != 0 or not scalar_direct_operand(packed_a(first)) { give back false }
+    if width == 13 {
+        if first & 255 != F_PUSH2 or not scalar_direct_operand(packed_b(first)) { give back false }
+    } else {
+        if first & 255 != F_PUSH or packed_b(first) != 0 { give back false }
+        pilot expr = cd[target + 4]
+        pilot eop = expr & 255
+        if (eop != F_ADD and eop != F_SUB and eop != F_MUL) or packed_c(expr) != 0 or not scalar_direct_operand(packed_a(expr)) or not scalar_direct_operand(packed_b(expr)) { give back false }
+    }
+    pilot invoke = cd[back - 9]
+    if invoke & 255 != F_INVOKE or packed_a(invoke) != 1 or packed_c(invoke) != 0 { give back false }
+    if cd[back - 8] != 0 or cd[back - 7] != 0 { give back false }
+    if cd[back - 6] != (F_POPN | (1 << 8)) or cd[back - 5] != (F_POPN | (1 << 8)) { give back false }
+    if cd[back - 4] != OP_INC_LOCAL or cd[back - 3] != index - LOCAL0 or cd[back - 1] != back + 1 { give back false }
+    give back true
+}
+
+-- A normal iteration has already run at this site. Batch only spare capacity
+-- under the exact current method-cache identity: no allocation or GC can
+-- happen inside the chunk. At each growth boundary the ordinary body does
+-- the append and observes its original safepoints and accounting.
+task list_append_chunk(target: int, back: int) -> void {
+    if budget_steps != 0 or budget_cells != 0 or gc_wanted or vm_status != ST_RUN { give back }
+    pilot header = code(target)
+    pilot iq = reduction_address(packed_a(header))
+    pilot bq = reduction_address(packed_b(header))
+    if iq >= sp or bq >= sp or iq == bq or vs_t(iq) != T_INT or vs_t(bq) != T_INT { give back }
+    pilot first = vs_i(iq)
+    pilot mut limit = vs_i(bq)
+    -- Conservative signed 31-bit lane, also proves affine multiplication
+    -- fits the original checked integer fast path at every position.
+    fixed pilot AFFINE_BOUND = 2147483648
+    if first <= 0 - AFFINE_BOUND or first >= AFFINE_BOUND or limit <= 0 - AFFINE_BOUND or limit >= AFFINE_BOUND { give back }
+    if header & 255 == F_LOOP_LT { limit -= 1 }
+    if first > limit { give back }
+    pilot mut step = 1
+    pilot stride = code(back - 2)
+    if stride >= 0 {
+        pilot sq = fbase + stride
+        if sq >= sp or sq == iq or vs_t(sq) != T_INT { give back }
+        step = vs_i(sq)
+    }
+    if step <= 0 or step >= AFFINE_BOUND { give back }
+    pilot count = (limit - first) / step + 1
+    pilot push = code(target + 3)
+    pilot receiver = packed_a(push)
+    if receiver >= IMM0 and receiver < LOCAL0 { give back }
+    pilot rq = reduction_address(receiver)
+    if rq >= sp or rq == iq or vs_t(rq) != T_LIST { give back }
+    pilot id = vs_i(rq)
+    -- invoke_cached's LIST_PUSH admission: version, receiver tag, native code.
+    pilot key = (mt_version << 32) | T_LIST
+    if code(back - 8) != key { give back }
+    pilot found = code(back - 7)
+    if found & 3 != 2 or (found >> 2) < 0 or (found >> 2) >= nt_code.length() or nt_code[found >> 2] != NAT_LIST_PUSH { give back }
+    pilot len = ob_len(id)
+    pilot room = ob_cap(id) - len
+    pilot mut take = count
+    if room < take { take = room }
+    if take < 2 { give back }
+    pilot mut tag = T_INT
+    pilot mut payload = 0
+    pilot mut operation = 0
+    pilot mut rhs = 0
+    if back - target == 13 {
+        pilot src = packed_b(push)
+        if src >= IMM0 and src < LOCAL0 { payload = src - IMM_ZERO }
+        else {
+            pilot vq = reduction_address(src)
+            if vq == sp or vq == iq { operation = F_PUSH }
+            else {
+                if vq >= sp { give back }
+                tag = vs_t(vq)
+                if tag == T_UNDEF { give back }
+                payload = vs_i(vq)
+            }
+        }
+    } else {
+        pilot expression = code(target + 4)
+        pilot a = packed_a(expression)
+        pilot b = packed_b(expression)
+        -- The left operand is the copied iteration local, or its hidden
+        -- source; the right operand is an invariant int.
+        if a >= IMM0 and a < LOCAL0 { give back }
+        pilot aq = reduction_address(a)
+        if aq != sp and aq != iq { give back }
+        if not (b >= IMM0 and b < LOCAL0) {
+            pilot bslot = reduction_address(b)
+            if bslot >= sp or bslot == iq { give back }
+        }
+        if not reduction_is_int(b) { give back }
+        rhs = reduction_int(b)
+        if rhs <= 0 - AFFINE_BOUND or rhs >= AFFINE_BOUND { give back }
+        operation = expression & 255
+    }
+    pilot start = ob_start(id) + len
+    pilot mut pos = first
+    for each q in 0..take {
+        pilot mut value = payload
+        if operation == F_PUSH { value = pos }
+        else if operation == F_ADD { value = pos + rhs }
+        else if operation == F_SUB { value = pos - rhs }
+        else if operation == F_MUL { value = pos * rhs }
+        ar_t_set(start + q, tag)
+        ar_i_set(start + q, value)
+        pos += step
+    }
+    ob_len_set(id, len + take)
+    vs_i_set(iq, pos)
+    if take == count { pc = code(target + 1) >> 8 }
+    -- Otherwise pc remains at the original loop test; the next ordinary
+    -- push grows the arena exactly when it did before.
+}
+
+-- A list traversal reduction into an existing integer binding. The F_ITER
+-- pushes one element, the F_ADD incorporates it with a named accumulator,
+-- then the slow-path MOVE follower and element drop remain in place.
+task list_sum_shape(target: int, back: int) -> bool {
+    if back - target != 5 { give back false }
+    pilot iter = cd[target]
+    if iter & 255 != F_ITER or packed_c(iter) != 0 { give back false }
+    pilot receiver = packed_a(iter)
+    pilot index = packed_b(iter)
+    if receiver < LOCAL0 or index < LOCAL0 or receiver == index { give back false }
+    if cd[target + 1] != (F_JUMP_IF_FALSE | ((back + 1) << 8)) { give back false }
+    pilot add = cd[target + 2]
+    pilot acc = packed_a(add)
+    pilot elem = packed_b(add)
+    if add & 255 != F_ADD or not scalar_writable_operand(acc) or packed_c(add) != acc or elem < LOCAL0 or acc == receiver or acc == index or acc == elem { give back false }
+    if cd[target + 3] != (F_MOVE | (acc << 44)) or cd[target + 4] != (F_POPN | (1 << 8)) { give back false }
+    give back true
+}
+
+-- Only int cells can join the native loop. A mixed element or overflow
+-- side-exits *before* that iteration, committing all completed additions
+-- so the original VM does the widening/check, dispatch or diagnostic.
+task list_sum_chunk(target: int) -> void {
+    if budget_steps != 0 or budget_cells != 0 or gc_wanted or vm_status != ST_RUN { give back }
+    pilot iter = code(target)
+    pilot rq = reduction_address(packed_a(iter))
+    pilot iq = reduction_address(packed_b(iter))
+    pilot add = code(target + 2)
+    pilot aq = reduction_address(packed_a(add))
+    if rq >= sp or iq >= sp or aq >= sp or rq == iq or rq == aq or iq == aq or reduction_address(packed_b(add)) != sp { give back }
+    if vs_t(rq) != T_LIST or vs_t(iq) != T_INT or vs_t(aq) != T_INT { give back }
+    pilot id = vs_i(rq)
+    pilot start = ob_start(id)
+    pilot len = ob_len(id)
+    pilot mut i = vs_i(iq)
+    if i < 0 or i > len { give back }
+    pilot mut sum = vs_i(aq)
+    pilot lo = INT_MIN
+    pilot hi = INT_MAX
+    repeat while i < len {
+        pilot cell = start + i
+        if ar_t(cell) != T_INT { break }
+        pilot value = ar_i(cell)
+        if not ((value >= 0 and sum <= hi - value) or (value < 0 and sum >= lo - value)) { break }
+        sum += value
+        i += 1
+    }
+    vs_i_set(iq, i)
+    vs_i_set(aq, sum)
+    if i == len { pc = code(target + 1) >> 8 }
+}
+
 -- Producer-qualified two-multiply arithmetic expression. No reassociation:
 -- the two multiply results are rounded in the original order, then added or
 -- subtracted. Only num cells are admitted; all mixed/int/user operations run
@@ -6390,6 +6573,8 @@ task vm_loop() -> int {
     pilot vm_f_jump = F_JUMP
     pilot vm_f_jump_if_false = F_JUMP_IF_FALSE
     pilot vm_f_jump_if_true = F_JUMP_IF_TRUE
+    pilot vm_f_list_append = F_LIST_APPEND_BACKEDGE
+    pilot vm_f_list_sum = F_LIST_SUM_BACKEDGE
     pilot vm_f_loop_lt = F_LOOP_LT
     pilot vm_f_new = F_NEW
     pilot vm_f_popn = F_POPN
@@ -6463,6 +6648,17 @@ task vm_loop() -> int {
             }
             if op == vm_f_new {
                 new_fused(w)
+                continue
+            }
+            if op == vm_f_list_append {
+                pilot back = pc - 1
+                pc = w >> 8
+                list_append_chunk(pc, back)
+                continue
+            }
+            if op == vm_f_list_sum {
+                pc = w >> 8
+                list_sum_chunk(pc)
                 continue
             }
             pilot q = sp - 1
@@ -7126,6 +7322,9 @@ fixed pilot F_NEW = 136
 fixed pilot F_REDUCTION_BACKEDGE = 137
 -- Group marker replaces only the first multiply opcode; originals remain.
 fixed pilot F_NUMGROUP = 138
+-- The original jump target is unchanged; only the back-edge opcode is marked.
+fixed pilot F_LIST_APPEND_BACKEDGE = 139
+fixed pilot F_LIST_SUM_BACKEDGE = 140
 -- a is the iterable, b the hidden position; a F_JUMP_IF_FALSE follows
 fixed pilot F_ITER = 129
 
@@ -7364,7 +7563,10 @@ task fuse_unit(from: int, first_proto: int) -> void {
     for each f in 0..backedges.length() {
         pilot q = backedges[f]
         pilot w = cd[q]
-        if reduction_shape(w >> 8, q) { cd[q] = F_REDUCTION_BACKEDGE | ((w >> 8) << 8) }
+        pilot target = w >> 8
+        if reduction_shape(target, q) { cd[q] = F_REDUCTION_BACKEDGE | (target << 8) }
+        else if list_append_shape(target, q) { cd[q] = F_LIST_APPEND_BACKEDGE | (target << 8) }
+        else if list_sum_shape(target, q) { cd[q] = F_LIST_SUM_BACKEDGE | (target << 8) }
     }
     for each q in fz_fill_sites { fz_mark_fill(q, from) }
     mark_numgroups(from)

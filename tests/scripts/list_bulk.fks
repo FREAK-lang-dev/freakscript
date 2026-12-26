@@ -1,0 +1,57 @@
+-- Counted native append of invariant cells and affine ints, then independent
+-- int-list reduction. Aliases, negative starts and positive strides agree.
+task stamp(xs, begin, end, stride, value) {
+    for each i in begin..end step stride { xs.push(value) }
+}
+task affine(xs, begin, end, stride, mul) {
+    for each i in begin..=end step stride { xs.push(i * mul) }
+}
+task offset(xs, begin, end, delta) {
+    for each i in begin..end { xs.push(i + delta) }
+}
+task indices(xs, begin, end) {
+    for each i in begin..end { xs.push(i) }
+}
+task total(xs, initial) {
+    pilot mut sum = initial
+    for each v in xs { sum += v }
+    give back sum
+}
+pilot xs = []
+pilot alias = xs
+pilot ref = [17]
+stamp(xs, 0, 20, 1, ref)
+ref[0] = 23
+say alias.length()
+say alias[0]
+say alias[19]
+stamp(xs, 0, 12, 2, 9.125)
+say alias[20]
+say alias[25]
+pilot ints = []
+affine(ints, 0 - 20, 20, 5, 3)
+offset(ints, 0, 8, 100)
+indices(ints, 2, 9)
+say ints
+say total(ints, 10)
+say total([], 77)
+-- A dynamically resolved user method is not the cached built-in append.
+shape Bag { cells }
+impl Bag {
+    task push(self, v) { self.cells.push(v + 1) }
+}
+pilot bag = Bag { cells: [] }
+stamp(bag, 0, 12, 1, 4)
+say bag.cells
+-- An arbitrary mixed list side exits to ordinary addition.
+say total([1, 2, 3.5, 4], 0)
+--> 20
+--> [23]
+--> [23]
+--> 9.125
+--> 9.125
+--> [-60, -45, -30, -15, 0, 15, 30, 45, 60, 100, 101, 102, 103, 104, 105, 106, 107, 2, 3, 4, 5, 6, 7, 8]
+--> 873
+--> 77
+--> [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5]
+--> 10.5

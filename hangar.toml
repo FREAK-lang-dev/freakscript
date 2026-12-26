@@ -115,3 +115,5 @@ word_pool = "tests/word_pool_test.fk"
 list_fill = "tests/list_fill_test.fk"
 
 scalar_reduction = "tests/scalar_reduction_test.fk"
+
+list_bulk = "tests/list_bulk_test.fk"
