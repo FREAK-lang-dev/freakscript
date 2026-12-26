@@ -109,3 +109,5 @@ game_sprite = "tests/game_sprite_test.fk"
 process_run = "tests/process_run_test.fk"
 
 list_fast = "tests/list_fast_test.fk"
+
+word_pool = "tests/word_pool_test.fk"
