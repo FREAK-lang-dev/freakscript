@@ -62,7 +62,7 @@ task main() {
     st = fks_run()
     if st != 0 { say "module error: " + fks_error() }
     test_assert("modules run", st == 0)
-    pilot want = "helpers loaded\nhello Yuuko\nhello Marimo\n[hello Sumika]\n3\nBadge \{ rank: \"captain\" \}\n"
+    pilot want = "helpers loaded\nhelpers deferred\nhello Yuuko\nhello Marimo\n[hello Sumika]\n3\nBadge \{ rank: \"captain\" \}\n"
     if fks_output() != want { say fks_output() }
     test_assert("module output", fks_output() == want)
 

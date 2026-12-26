@@ -1,0 +1,6 @@
+eventually { say "bye" }
+say "hi"
+give back 7
+say "unreachable"
+--> hi
+--> bye

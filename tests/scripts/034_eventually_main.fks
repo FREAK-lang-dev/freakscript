@@ -1,0 +1,11 @@
+eventually { say "bye" }
+task main() {
+    eventually { say "main's defer" }
+    say "main"
+    give back 42
+}
+say "top"
+--> top
+--> main
+--> main's defer
+--> bye

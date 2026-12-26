@@ -6872,11 +6872,13 @@ task compile_unit(file: word, source: word, is_main: bool) -> int {
         if ar == 1 { emit1(OP_GET_GLOBAL, global_slot(N_ARGS)) }
         if ar > 1 { c_fail("main takes no parameters or one (the args)") }
         emit1(OP_CALL, ar)
-        emit(OP_HALT)
     } else {
         emit(OP_NOBODY)
-        emit(OP_HALT)
     }
+    -- The script/module frame is itself a scope. Keep its result while
+    -- running the top-level deferred blocks, just as on explicit give back.
+    if c_ok() { emit_eventually(0 - 1, true) }
+    emit(OP_HALT)
     repeat while lc_name.length() > cf_lbase[fdepth] { drop_local() }
     cf_proto.pop()
     cf_scope.pop()

@@ -460,7 +460,7 @@ annotation). A curse unwinds the whole script; there is no `try`/`catch`.
 |---|---|
 | `foreshadow pilot x = v` / `payoff x` | if a foreshadowed binding leaves scope without `payoff`, the script prints a warning to stderr at that point: `Chekhov's gun was never fired: x` |
 | `deus_ex_machina "monologue" { }` | runs the block. A monologue under 20 words fails to load: `A miracle needs at least 20 words of setup.` More than 3 miracles in one file warns, more than 10 fails to load |
-| `eventually { }` | runs when the enclosing block exits (normally, or by `give back`, `break`, `continue`), last registered first. `eventually if cond { }` checks `cond` at exit |
+| `eventually { }` | runs when the enclosing block exits (normally, or by `give back`, `break`, `continue`), last registered first. `eventually if cond { }` checks `cond` at exit. At top level, deferred blocks run on normal script exit (after `main`, if present) or before a module finishes loading. They do not run on a curse. |
 | `isekai { } bringing back { a, b }` | runs the block in a fresh scope; only the listed bindings come back out |
 | `knowing this will hurt, f()` / `sadly f()` / `for science, f()` | plain calls (prefixes are recorded for `fks audit`, 🔜) |
 | annotations `@protagonist`, `@nakige`, ... | accepted and ignored |

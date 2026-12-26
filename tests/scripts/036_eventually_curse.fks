@@ -1,0 +1,5 @@
+eventually { say "wrong" }
+say "hi"
+curse "stop"
+--> hi
+--! stop

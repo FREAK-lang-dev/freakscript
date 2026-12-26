@@ -6,3 +6,4 @@ task greet(name) {
 shape Badge { rank: word }
 task badge(rank) => Badge { rank }
 say "helpers loaded"
+eventually { say "helpers deferred" }
