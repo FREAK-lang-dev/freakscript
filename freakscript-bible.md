@@ -480,7 +480,10 @@ annotation). A curse unwinds the whole script; there is no `try`/`catch`.
 - `use self::helpers` loads `helpers.fks` from the directory of the current
   file, runs its top level once, and binds the namespace `helpers`.
   `use self::helpers::{greet}` binds `greet`. `use self::sub::thing` loads
-  `sub/thing.fks`. Every top-level task, shape, variant, doctrine and
+  `sub/thing.fks`. Nested modules resolve their own `self::` paths from
+  their directory; modules from different directories remain distinct.
+  Namespace aliases belong to the importing module (or the main script).
+  Every top-level task, shape, variant, doctrine and
   binding of a module is visible to the importer. A load cycle is a curse.
   In v0.1 a module loads when its `use` runs, after the importer was
   compiled, so the importer reaches a module's shapes and variants through
@@ -663,7 +666,10 @@ collects it instead: `fks_output() -> word`, `fks_clear_output()`.
 ### 14.4 Errors
 
 `fks_error()` is the curse or load error text, `fks_error_line()` its line,
-`fks_error_file()` its script name.
+`fks_error_file()` its script name. `fks_error_source_line()` returns the
+corresponding line from the exact source supplied at compilation (or an empty
+word if unavailable), including module compile errors and runtime curses.
+It never reads the filesystem again.
 
 ### 14.5 Snapshots (🔜 v0.2)
 
@@ -677,9 +683,14 @@ point. v0.1 keeps that invariant; the two tasks land in v0.2.
 
 ### 14.6 Modules from the host
 
-When a script runs `use self::x`, a host that called
+Set `fks_set_module_root(dir)` before `fks_load` to choose the main script's
+module base directory (the CLI sets it to the script directory). Nested
+module identities are logical root-and-path pairs; the loader does not
+coalesce filesystem aliases such as symlinks. When a script runs
+`use self::x`, a host that called
 `fks_host_modules(true)` gets `FKS_HOST` with `fks_host_name()` =
-`"use::x"`; it answers with `fks_return_word(source)` or
+`"use::x"`; a nested import from `sub/a` of `self::b` requests
+`"use::sub/b"`. The callback answers with `fks_return_word(source)` or
 `fks_return_nobody()` (not found). Without it, the CLI loader reads files.
 
 ---

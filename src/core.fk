@@ -532,6 +532,7 @@ pilot mut vm_status = 0
 pilot mut vm_error: word = ""
 pilot mut vm_error_line = 0
 pilot mut vm_error_file: word = ""
+pilot mut vm_error_unit = 0 - 1
 pilot mut steps_left = 0
 pilot mut budget_steps = 0
 pilot mut budget_depth = 10000
@@ -561,8 +562,9 @@ task code_sync() -> void {
 }
 pilot mut cd_file: List<int> = []
 
--- file names of loaded scripts (by index)
+-- Names and exact input bytes of compiled units (by bytecode file index).
 pilot mut sf_name: List<word> = []
+pilot mut sf_source: List<word> = []
 
 task curse(msg: word) -> void {
     if vm_status == FKS_CURSED { give back }
@@ -570,10 +572,16 @@ task curse(msg: word) -> void {
     vm_error = msg
     pilot mut at = pc - 1
     if at < 0 { at = 0 }
+    vm_error_line = 0
+    vm_error_file = ""
+    vm_error_unit = 0 - 1
     if at < cd_line.length() {
         vm_error_line = cd_line[at]
         pilot f = cd_file[at]
-        if f >= 0 and f < sf_name.length() { vm_error_file = sf_name[f] }
+        if f >= 0 and f < sf_name.length() {
+            vm_error_file = sf_name[f]
+            vm_error_unit = f
+        }
     }
 }
 
@@ -2184,7 +2192,7 @@ task name_ref(allow_assign: bool) -> void {
             emit2(OP_GET_STATIC, ty, member)
             give back
         }
-        pilot ns = nm_ns[name]
+        pilot ns = module_alias(name)
         if ns >= 0 {
             advance()
             if tkind(0) != TK_NAME_ {
@@ -3923,10 +3931,14 @@ task use_stmt() -> void {
                 break
             }
         }
+        if path == "" {
+            c_fail("expected a module name after self::")
+            give back
+        }
         pilot mi = module_index(path)
         emit1(OP_USE, mi)
-        pilot ns = ns_new(last, "")
-        mod_ns[mi] = ns
+        pilot ns = mod_ns[mi]
+        bind_module_alias(name_id(last), ns)
         for each q in 0..picks.length() {
             emit2(OP_GET_NS, ns, picks[q])
             bind_name(picks[q])
@@ -3940,6 +3952,8 @@ task use_stmt() -> void {
 task bind_name(name: int) -> void {
     pilot global_ctx = cf_kind[fdepth] == FN_SCRIPT and cf_scope[fdepth] == 0
     if global_ctx {
+        -- Imported bindings belong to the importing module, not the main script.
+        if c_module >= 0 and not c_importnames.contains(name) { c_importnames.push(name) }
         emit1(OP_SET_GLOBAL, top_slot(name))
     } else {
         add_local(name)
@@ -3949,19 +3963,70 @@ task bind_name(name: int) -> void {
 -- modules loaded with use self::...: path, namespace, state
 -- mod_state: 0 = not loaded, 1 = loading, 2 = loaded
 pilot mut mod_path: List<word> = []
+pilot mut mod_root: List<word> = []
 pilot mut mod_ns: List<int> = []
 pilot mut mod_state: List<int> = []
 pilot mut mod_entry: List<int> = []
 
-task module_index(path: word) -> int {
-    for each q in 0..mod_path.length() {
-        if mod_path[q] == path { give back q }
+-- Main receives the base directory through fks_set_module_root. Nested
+-- units retain that base and resolve self:: relative to their logical path.
+pilot mut c_module = 0 - 1
+pilot mut c_module_root: word = ""
+pilot mut c_importnames: List<int> = []
+pilot mut alias_unit: List<int> = []
+pilot mut alias_root: List<word> = []
+pilot mut alias_name: List<int> = []
+pilot mut alias_ns: List<int> = []
+
+task module_alias(name: int) -> int {
+    for each q in 0..alias_name.length() {
+        if alias_unit[q] == c_module and alias_root[q] == c_module_root and alias_name[q] == name {
+            give back alias_ns[q]
+        }
     }
-    mod_path.push(path)
-    mod_ns.push(0 - 1)
+    give back nm_ns[name]
+}
+
+task bind_module_alias(name: int, ns: int) -> void {
+    for each q in 0..alias_name.length() {
+        if alias_unit[q] == c_module and alias_root[q] == c_module_root and alias_name[q] == name {
+            alias_ns[q] = ns
+            give back
+        }
+    }
+    alias_unit.push(c_module)
+    alias_root.push(c_module_root)
+    alias_name.push(name)
+    alias_ns.push(ns)
+}
+
+task module_index(path: word) -> int {
+    pilot mut resolved = path
+    if c_module >= 0 {
+        pilot parent = mod_path[c_module]
+        pilot mut k = parent.byte_length() - 1
+        repeat while k >= 0 {
+            if parent.byte_at(k) == 47 {
+                resolved = parent.substring(0, k + 1) + path
+                break
+            }
+            k -= 1
+        }
+    }
+    for each q in 0..mod_path.length() {
+        if mod_root[q] == c_module_root and mod_path[q] == resolved { give back q }
+    }
+    pilot mi = mod_path.length()
+    mod_path.push(resolved)
+    mod_root.push(c_module_root)
+    -- Display a logical path in diagnostics, but allocate a fresh namespace
+    -- for each root/path identity rather than interning its display name.
+    ns_name.push("self::" + resolved.replace("/", "::"))
+    ns_cap.push("")
+    mod_ns.push(ns_name.length() - 1)
     mod_state.push(0)
     mod_entry.push(0 - 1)
-    give back mod_path.length() - 1
+    give back mi
 }
 
 -- ════════════════════════════════════════════════════════════════════════
@@ -6728,7 +6793,7 @@ pilot mut c_modnames: List<int> = []
 
 -- the global slot of a top-level name, honouring a module prefix
 task top_slot(name: int) -> int {
-    if c_prefix != "" and c_modnames.contains(name) {
+    if c_prefix != "" and (c_modnames.contains(name) or c_importnames.contains(name)) {
         give back global_slot(name_id(c_prefix + nm_text[name]))
     }
     give back global_slot(name)
@@ -6869,6 +6934,7 @@ task compile_unit(file: word, source: word, is_main: bool) -> int {
     lex_reset()
     pilot first = lex_source(source)
     sf_name.push(file)
+    sf_source.push(source)
     c_file = sf_name.length() - 1
     if first < 0 {
         c_err = lex_error()
@@ -6969,7 +7035,7 @@ task use_module(mi: int) -> void {
         vm_status = FKS_HOST
         give back
     }
-    pilot path = module_file(mod_path[mi])
+    pilot path = module_file(mi)
     pilot r = fs::read_checked(path)
     pilot mut code = ""
     pilot mut why = ""
@@ -6984,16 +7050,21 @@ task use_module(mi: int) -> void {
     start_module(mi, code)
 }
 
-task module_file(path: word) -> word {
-    if module_root == "" { give back path + ".fks" }
-    give back module_root + "/" + path + ".fks"
+task module_file(mi: int) -> word {
+    if mod_root[mi] == "" { give back mod_path[mi] + ".fks" }
+    give back mod_root[mi] + "/" + mod_path[mi] + ".fks"
 }
 
 -- compiles a module's source and runs its top level as a frame
 task start_module(mi: int, source: word) -> void {
     pilot ns = mod_ns[mi]
     pilot saved_prefix = c_prefix
-    c_prefix = mod_path[mi] + "::"
+    pilot saved_module = c_module
+    pilot saved_root = c_module_root
+    c_module = mi
+    c_module_root = mod_root[mi]
+    c_importnames.clear()
+    c_prefix = "self::" + mi.to_word() + "::"
     copy_tokens_for_names(source)
     pilot entry = compile_unit(mod_path[mi] + ".fks", source, false)
     -- a module that failed to compile publishes nothing
@@ -7004,9 +7075,15 @@ task start_module(mi: int, source: word) -> void {
         }
     }
     c_prefix = saved_prefix
+    c_module = saved_module
+    c_module_root = saved_root
+    c_importnames.clear()
     c_modnames.clear()
     if entry < 0 {
         curse("module {mod_path[mi]} failed to load: {c_err} (line {c_err_line})")
+        vm_error_file = sf_name[c_file]
+        vm_error_unit = c_file
+        vm_error_line = c_err_line
         give back
     }
     mod_state[mi] = 1
@@ -9392,6 +9469,7 @@ task nat_json(code: int) -> void {
 pilot mut api_error: word = ""
 pilot mut api_error_line = 0
 pilot mut api_error_file: word = ""
+pilot mut api_error_unit = 0 - 1
 pilot mut api_entry = 0 - 1
 pilot mut api_ready = false
 pilot mut api_warnings: List<word> = []
@@ -9431,6 +9509,10 @@ task fks_reset_state() -> void {
     vm_error = ""
     vm_error_line = 0
     vm_error_file = ""
+    vm_error_unit = 0 - 1
+    api_error_line = 0
+    api_error_file = ""
+    api_error_unit = 0 - 1
     budget_steps = 0
     budget_depth = 10000
     budget_cells = 0
@@ -9439,6 +9521,7 @@ task fks_reset_state() -> void {
     cd_line.clear()
     cd_file.clear()
     sf_name.clear()
+    sf_source.clear()
     k_t.clear()
     k_i.clear()
     k_f.clear()
@@ -9485,6 +9568,7 @@ task fks_reset_state() -> void {
     gc_fixed_names.clear()
     gc_type_of.clear()
     mod_path.clear()
+    mod_root.clear()
     mod_ns.clear()
     mod_state.clear()
     mod_entry.clear()
@@ -9492,6 +9576,13 @@ task fks_reset_state() -> void {
     out_buf.clear()
     out_pending = ""
     c_prefix = ""
+    c_module = 0 - 1
+    c_module_root = ""
+    c_importnames.clear()
+    alias_unit.clear()
+    alias_root.clear()
+    alias_name.clear()
+    alias_ns.clear()
     c_modnames.clear()
     lc_name.clear()
     lc_depth.clear()
@@ -9642,18 +9733,22 @@ task set_error_from_compile(file: word) -> void {
     api_error = c_err
     api_error_line = c_err_line
     api_error_file = file
+    api_error_unit = c_file
 }
 
 task set_error_from_vm() -> void {
     api_error = vm_error
     api_error_line = vm_error_line
     api_error_file = vm_error_file
+    api_error_unit = vm_error_unit
 }
 
 -- compiles a script; false + fks_error() on a load error
 task fks_load(name: word, source: word) -> bool {
     ensure_ready()
     c_warnings.clear()
+    c_module = 0 - 1
+    c_module_root = module_root
     pilot entry = compile_unit(name, source, true)
     for each k in 0..c_warnings.length() { api_warnings.push(c_warnings[k]) }
     if entry < 0 {
@@ -10032,6 +10127,16 @@ task fks_flush() -> void { flush_output() }
 task fks_error() -> word { give back api_error }
 task fks_error_line() -> int { give back api_error_line }
 task fks_error_file() -> word { give back api_error_file }
+
+-- The source is captured at compilation, including host-provided modules.
+-- Never reopen a mutable path (the file may have changed or disappeared).
+task fks_error_source_line() -> word {
+    if api_error_unit < 0 or api_error_unit >= sf_source.length() or api_error_line < 1 { give back "" }
+    pilot lines = sf_source[api_error_unit].split("\n")
+    if api_error_line > lines.length() { give back "" }
+    pilot line: word = lines[api_error_line - 1]
+    give back line.replace("\r", "")
+}
 
 -- load warnings (foreshadow at top level, many miracles), then cleared
 task fks_warning_count() -> int { give back api_warnings.length() }
