@@ -1,6 +1,6 @@
 -- Optional single-VM game host. No platform graphics or audio dependency.
 -- Only this module owns the script VM while a game is loaded.
-use self::core::{fks_reset, fks_load, fks_run, fks_call, fks_resume, fks_push_int, fks_host_task, fks_host_modules, fks_grant, fks_set_budget, fks_error, fks_host_name, fks_arg_count, fks_arg_type, fks_arg_word, fks_arg_indexed_rgba, fks_frame_dimensions_ok, fks_return_nobody, fks_return_bool, fks_result_type, fks_result_bool, fks_heap_cells, fks_collect}
+use self::core::{fks_enable_gfx, fks_reset, fks_load, fks_run, fks_call, fks_resume, fks_push_int, fks_host_task, fks_host_modules, fks_grant, fks_set_budget, fks_error, fks_host_name, fks_arg_count, fks_arg_type, fks_arg_word, fks_arg_indexed_rgba, fks_frame_dimensions_ok, fks_return_nobody, fks_return_bool, fks_result_type, fks_result_bool, fks_heap_cells, fks_collect}
 
 -- Per-frame work limits, not security isolation. A host call is also bounded
 -- separately so a script cannot consume unbounded work outside VM instructions.
@@ -71,6 +71,7 @@ task game_load(name: word, source: word, width: int, height: int, scale: int) ->
     game_scale = scale
     game_clear_keys()
     fks_reset()
+    fks_enable_gfx()
     -- This example host grants time only, and refuses module-loading requests.
     -- The VM is not a security sandbox for hostile scripts.
     fks_host_modules(true)

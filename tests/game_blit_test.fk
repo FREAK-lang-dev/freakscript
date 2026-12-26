@@ -1,0 +1,130 @@
+use self::core::{fks_reset, fks_enable_gfx, fks_load, fks_run, fks_call, fks_push_int, fks_push_num, fks_error, fks_result_int, fks_global_json, fks_set_global_json, fks_set_budget}
+use self::game::{game_load, game_step}
+use std::test::{test_assert}
+
+task pixels_json(pixels: List<int>) -> word {
+    pilot mut b = ByteBuffer::new()
+    b.write_word("[")
+    for each k in 0..pixels.length() {
+        if k != 0 { b.write_word(",") }
+        b.write_word(pixels[k].to_word())
+    }
+    b.write_word("]")
+    pilot s = b.to_word()
+    b.release()
+    give back s
+}
+
+task draw(dw: int, dh: int, sw: int, sh: int, x: int, y: int, t: int) -> int {
+    fks_push_int(dw)
+    fks_push_int(dh)
+    fks_push_int(sw)
+    fks_push_int(sh)
+    fks_push_int(x)
+    fks_push_int(y)
+    fks_push_int(t)
+    give back fks_call("draw", 7)
+}
+
+task reference_case(dw: int, dh: int, sw: int, sh: int, x: int, y: int, t: int) -> bool {
+    pilot mut dst: List<int> = []
+    pilot mut src: List<int> = []
+    repeat dw * dh times { dst.push(7) }
+    for each k in 0..(sw * sh) { src.push((k * 19) % 4) }
+    pilot src_original = pixels_json(src)
+    if not fks_set_global_json("dst", pixels_json(dst)) { give back false }
+    if not fks_set_global_json("src", src_original) { give back false }
+
+    -- The reference deliberately iterates the source, not a preclipped
+    -- rectangle, and tests destination bounds and transparency independently.
+    pilot mut count = 0
+    for each row in 0..sh {
+        for each col in 0..sw {
+            pilot v = src[row * sw + col]
+            pilot dx = x + col
+            pilot dy = y + row
+            if dx >= 0 and dx < dw and dy >= 0 and dy < dh and v != t {
+                dst[dy * dw + dx] = v
+                count += 1
+            }
+        }
+    }
+    if draw(dw, dh, sw, sh, x, y, t) != 0 { give back false }
+    give back fks_result_int() == count and fks_global_json("dst") == pixels_json(dst) and fks_global_json("src") == src_original
+}
+
+task check_refusal(before: word, source: word, why: word, dw: int, dh: int, sw: int, sh: int, x: int, y: int, t: int) -> bool {
+    if not fks_set_global_json("dst", before) or not fks_set_global_json("src", source) { give back false }
+    pilot st = draw(dw, dh, sw, sh, x, y, t)
+    give back st == 2 and fks_error().contains(why) and fks_global_json("dst") == before and fks_global_json("src") == source
+}
+
+task main() {
+    fks_reset()
+    pilot code = "pilot mut dst = []\npilot mut src = []\ntask draw(dw,dh,sw,sh,x,y,t) => gfx::blit(dst,dw,dh,src,sw,sh,x,y,t)\ntask alias_blit() => gfx::blit(dst,2,2,dst,2,2,0,0,-1)\ntask wrong_type(x) => gfx::blit(dst,2,2,src,2,2,x,0,-1)\n"
+    -- The operation is absent before an explicit embedding opt-in.
+    pilot loaded = fks_load("sealed.fks", code)
+    test_assert("ordinary script cannot access blit", not loaded or fks_run() != 0 or draw(1,1,1,1,0,0,-1) == 2)
+    fks_reset()
+    fks_enable_gfx()
+    fks_enable_gfx()
+    test_assert("blit registered", fks_load("blit.fks", code) and fks_run() == 0)
+
+    pilot mut cases = 0
+    pilot mut all_match = true
+    for each dw in 1..4 {
+        for each dh in 1..4 {
+            for each sw in 1..4 {
+                for each sh in 1..4 {
+                    for each x in -3..4 {
+                        for each y in -3..4 {
+                            for each t in -1..1 {
+                                if not reference_case(dw,dh,sw,sh,x,y,t) { all_match = false }
+                                cases += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    test_assert("all clipped, opaque and transparent oracle cases", all_match and cases == 7938)
+    say "sprite differential cases: {cases}"
+
+    test_assert("maximum coordinate is offscreen", reference_case(2,2,1,1,9223372036854775807,0,-1))
+    test_assert("minimum coordinate is offscreen", reference_case(2,2,1,1,-9223372036854775807 - 1,0,-1))
+    test_assert("minimum vertical coordinate is offscreen", reference_case(2,2,1,1,0,-9223372036854775807 - 1,-1))
+    test_assert("zero width", check_refusal("[7,7,7,7]", "[1,2,3,4]", "invalid dimensions", 0,2,2,2,0,0,-1))
+    test_assert("bad product", check_refusal("[7,7,7,7]", "[1,2,3,4]", "invalid dimensions", 9223372036854775807,2,2,2,0,0,-1))
+    test_assert("bad source length", check_refusal("[7,7,7,7]", "[1,2]", "list lengths", 2,2,2,2,0,0,-1))
+    test_assert("bad destination length", check_refusal("[7,7]", "[1,2,3,4]", "list lengths", 2,2,2,2,0,0,-1))
+    test_assert("boolean destination value", check_refusal("[7,7,7,true]", "[1,2,3,4]", "destination cells", 2,2,2,2,0,0,-1))
+    -- A malformed unrelated destination cell is never read, written or
+    -- admitted as a valid complete frame. Presentation validates it separately.
+    test_assert("set unrelated destination", fks_set_global_json("dst", "[7,7,7,true]") and fks_set_global_json("src", "[1]"))
+    test_assert("unrelated destination untouched", draw(2,2,1,1,0,0,-1) == 0 and fks_result_int() == 1 and fks_global_json("dst") == "[1,7,7,true]")
+    test_assert("clipped malformed cell refused", check_refusal("[7,7,7,true]", "[1]", "destination cells", 2,2,1,1,1,1,-1))
+    test_assert("negative source value", check_refusal("[7,7,7,7]", "[1,2,3,-1]", "source cells", 2,2,2,2,0,0,-1))
+    test_assert("oversized source index outside clipped area", check_refusal("[7,7,7,7]", "[1,2,3,256]", "source cells", 2,2,2,2,1,1,-1))
+    test_assert("boolean source value", check_refusal("[7,7,7,7]", "[1,2,3,true]", "source cells", 2,2,2,2,0,0,-1))
+    test_assert("not a list", check_refusal("[7,7,7,7]", "1", "source list", 2,2,2,2,0,0,-1))
+    test_assert("invalid transparency", check_refusal("[7,7,7,7]", "[1,2,3,4]", "transparent index", 2,2,2,2,0,0,256))
+    test_assert("alias refusal", fks_call("alias_blit", 0) == 2 and fks_error().contains("distinct") and fks_global_json("dst") == "[7,7,7,7]")
+    fks_push_num(0.5)
+    test_assert("strict coordinate type", fks_call("wrong_type", 1) == 2 and fks_error().contains("must be an int") and fks_global_json("dst") == "[7,7,7,7]")
+
+    pilot mut large: List<int> = []
+    repeat 100 times { large.push(7) }
+    pilot before = pixels_json(large)
+    test_assert("set budget case", fks_set_global_json("dst", before) and fks_set_global_json("src", before))
+    fks_set_budget(100, 0, 0)
+    test_assert("native charges work and refuses before mutation", draw(10,10,10,10,0,0,-1) == 2 and fks_error().contains("Out of steps") and fks_global_json("dst") == before)
+
+    -- The actual game host installs the operation and native presentation
+    -- sees the resulting palette indices, not a detached copy.
+    pilot out = ByteBuffer::new()
+    pilot game = "pilot mut p = [0,0,0,0]\ntask frame(w,h,dt) \{ gfx::blit(p,w,h,[1,1],2,1,0,1,-1) gfx::present(p,[0,16711680]) give back true \}"
+    test_assert("game enables blit", game_load("sprite.fks", game, 2, 2, 1))
+    test_assert("sprite frame", game_step(16,out) == 0 and out.length() == 16 and out.byte_at(0) == 0 and out.byte_at(8) == 255 and out.byte_at(12) == 255)
+    out.release()
+}
