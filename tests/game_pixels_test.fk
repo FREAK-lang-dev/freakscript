@@ -1,0 +1,57 @@
+use self::core::{fks_reset, fks_load, fks_run, fks_resume, fks_host_task, fks_arg_indexed_rgba, fks_return_nobody, fks_error, fks_set_budget, fks_grant}
+use std::test::{test_assert}
+
+task paused(source: word) -> bool {
+    fks_reset()
+    fks_host_task("gfx", "present", 2)
+    if not fks_load("pixels.fks", source) { give back false }
+    give back fks_run() == 1
+}
+
+task main() {
+    pilot out = ByteBuffer::new()
+    test_assert("present pauses", paused("gfx::present([0, 1, 1, 0], [16711680, 65280])"))
+    test_assert("palette expansion", fks_arg_indexed_rgba(0, 1, 2, 2, 1, out))
+    pilot want = [255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255]
+    test_assert("exact RGBA length", out.length() == want.length())
+    for each k in 0..want.length() { test_assert("exact RGBA byte", out.byte_at(k) == want[k]) }
+    test_assert("scale 2", fks_arg_indexed_rgba(0, 1, 2, 2, 2, out))
+    test_assert("scale length", out.length() == 64)
+    for each y in 0..4 {
+        for each x in 0..4 {
+            pilot from = ((y / 2) * 2 + x / 2) * 4
+            pilot to = (y * 4 + x) * 4
+            for each c in 0..4 { test_assert("nearest pixel parity", out.byte_at(to + c) == want[from + c]) }
+        }
+    }
+    out.write_byte(256)
+    test_assert("sticky error is present", out.status() != 0)
+    test_assert("invalid index", not fks_arg_indexed_rgba(2, 1, 2, 2, 1, out) and out.length() == 0)
+    test_assert("bad dimensions", not fks_arg_indexed_rgba(0, 1, 9223372036854775807, 2, 8, out) and out.length() == 0)
+    test_assert("bad scale", not fks_arg_indexed_rgba(0, 1, 2, 2, 9, out))
+    test_assert("scale 3", fks_arg_indexed_rgba(0, 1, 2, 2, 3, out) and out.length() == 144)
+    test_assert("wrong length", not fks_arg_indexed_rgba(0, 1, 3, 2, 1, out))
+    fks_return_nobody()
+    test_assert("resume after refusal", fks_resume() == 0)
+    test_assert("not paused", not fks_arg_indexed_rgba(0, 1, 2, 2, 1, out))
+    test_assert("wrong pixel type pauses", paused("gfx::present([0, true], [0])"))
+    test_assert("no type coercion", not fks_arg_indexed_rgba(0, 1, 2, 1, 1, out))
+    test_assert("out of range pauses", paused("gfx::present([0, 1], [0])"))
+    test_assert("bad palette index", not fks_arg_indexed_rgba(0, 1, 2, 1, 1, out))
+    test_assert("negative index pauses", paused("gfx::present([-1], [0])"))
+    test_assert("negative palette index", not fks_arg_indexed_rgba(0, 1, 1, 1, 1, out))
+    test_assert("bad color pauses", paused("gfx::present([0], [16777216])"))
+    test_assert("bad color", not fks_arg_indexed_rgba(0, 1, 1, 1, 1, out))
+    test_assert("bad color type pauses", paused("gfx::present([0], [1.5])"))
+    test_assert("bad color type", not fks_arg_indexed_rgba(0, 1, 1, 1, 1, out))
+    test_assert("not lists pauses", paused("gfx::present(1, [0])"))
+    test_assert("not lists rejected", not fks_arg_indexed_rgba(0, 1, 1, 1, 1, out))
+    test_assert("empty palette pauses", paused("gfx::present([0], [])"))
+    test_assert("empty palette rejected", not fks_arg_indexed_rgba(0, 1, 1, 1, 1, out))
+    out.release()
+    fks_reset()
+    test_assert("monotonic source loads", fks_load("clock.fks", "time::monotonic_ns()"))
+    test_assert("clock sealed", fks_run() == 2 and fks_error().contains("did not grant time"))
+    fks_grant("time")
+    test_assert("clock access works", fks_load("clock.fks", "time::monotonic_ms()") and fks_run() == 0)
+}

@@ -9401,6 +9401,69 @@ task fks_arg_json(i: int) -> word {
     give back json_text(vs_t(q), vs_i(q), vs_f(q), 0)
 }
 
+-- Indexed game frames cross the host boundary without JSON serialization.
+-- RGB entries are 24-bit 0xRRGGBB; output is row-major, opaque RGBA8.
+-- Bound output to 4 MiB (one megapixel) even when scaling. The caller owns
+-- out and may reuse it; malformed arguments never leave a partial image.
+fixed pilot FRAME_MAX_PIXELS = 1048576
+fixed pilot FRAME_MAX_SCALE = 8
+fixed pilot FRAME_PALETTE_MAX = 256
+fixed pilot FRAME_RGB_MAX = 16777215
+fixed pilot FRAME_RGBA_BYTES = 4
+
+task fks_frame_dimensions_ok(width: int, height: int, scale: int) -> bool {
+    if width <= 0 or height <= 0 or scale <= 0 or scale > FRAME_MAX_SCALE { give back false }
+    if width > FRAME_MAX_PIXELS / scale or height > FRAME_MAX_PIXELS / scale { give back false }
+    give back width * scale <= FRAME_MAX_PIXELS / (height * scale)
+}
+
+task fks_arg_indexed_rgba(indexed_arg: int, palette_arg: int, width: int, height: int, scale: int, out: ByteBuffer) -> bool {
+    out.clear_status()
+    out.clear()
+    if vm_status != FKS_HOST { give back false }
+    if indexed_arg < 0 or indexed_arg >= hc_argc or palette_arg < 0 or palette_arg >= hc_argc { give back false }
+    if not fks_frame_dimensions_ok(width, height, scale) { give back false }
+    pilot wide = width * scale
+    pilot tall = height * scale
+    if vs_t(hc_base + indexed_arg) != T_LIST or vs_t(hc_base + palette_arg) != T_LIST { give back false }
+    pilot pixels = vs_i(hc_base + indexed_arg)
+    pilot palette = vs_i(hc_base + palette_arg)
+    pilot count = ob_len(palette)
+    if count < 1 or count > FRAME_PALETTE_MAX or ob_len(pixels) != width * height { give back false }
+    pilot ps = ob_start(palette)
+    pilot xs = ob_start(pixels)
+    for each k in 0..count {
+        if ar_t(ps + k) != T_INT or ar_i(ps + k) < 0 or ar_i(ps + k) > FRAME_RGB_MAX { give back false }
+    }
+    for each k in 0..(width * height) {
+        if ar_t(xs + k) != T_INT or ar_i(xs + k) < 0 or ar_i(xs + k) >= count { give back false }
+    }
+    out.reserve(wide * tall * FRAME_RGBA_BYTES)
+    if out.status() != 0 { give back false }
+    for each y in 0..height {
+        repeat scale times {
+            for each x in 0..width {
+                pilot rgb = ar_i(ps + ar_i(xs + y * width + x))
+                pilot r = (rgb >> 16) & 255
+                pilot g = (rgb >> 8) & 255
+                pilot b = rgb & 255
+                repeat scale times {
+                    out.write_byte(r)
+                    out.write_byte(g)
+                    out.write_byte(b)
+                    out.write_byte(255)
+                }
+            }
+        }
+    }
+    if out.status() != 0 or out.length() != wide * tall * FRAME_RGBA_BYTES {
+        out.clear_status()
+        out.clear()
+        give back false
+    }
+    give back true
+}
+
 task fks_return_int(n: int) -> void { ret_int(n) }
 task fks_return_num(n: num) -> void { ret_num(n) }
 task fks_return_word(w: word) -> void { ret_word(w) }
