@@ -1,0 +1,9 @@
+[project]
+name = "fks-png-pack"
+version = "0.1.0"
+kind = "app"
+entry = "src/main.fk"
+description = "Optional indexed PNG to checked FKS1 sheet converter"
+
+[modules]
+png = "src/png.fk"

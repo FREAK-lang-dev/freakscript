@@ -32,6 +32,8 @@ fixed pilot T_NS = 16
 fixed pilot T_RANGE = 17
 fixed pilot T_BOUND = 18
 fixed pilot T_DOCTRINE = 19
+-- Opt-in game-only packed, mutable byte storage.
+fixed pilot T_PIXELS = 20
 -- internal tags, never seen by scripts
 fixed pilot T_UPV = 30
 fixed pilot T_TOMB = 31
@@ -265,6 +267,7 @@ task word_bytes(w: word, a: int, len: int) -> word {
 -- num itself; every other tag keeps an int there (a value, or an object id).
 extern [C] {
     task memcpy(to: *mut c_void, from: *const c_void, bytes: usize) -> *mut c_void
+    task memset(to: *mut c_void, byte: std::ffi::c_int, bytes: usize) -> *mut c_void
 }
 
 task block_grow(m: int, used: int, bytes: int) -> int {
@@ -358,6 +361,13 @@ task ob_new(kind: int, cap: int) -> int {
     ob_cap_set(id, cap)
     give back id
 }
+
+-- PixelBuffer is a leaf object whose len is bytes and cap is arena cells.
+-- Moving the arena or collecting it never leaves a saved raw pointer.
+fixed pilot PIXELS_CELL_BYTES = 16
+task pixels_pointer(id: int) -> int { give back ar_m + (ob_start(id) << 4) }
+task pixels_read(id: int, k: int) -> int { give back ffi::read_u8(pixels_pointer(id) + k) }
+task pixels_write(id: int, k: int, value: int) -> void { ffi::write_u8(pixels_pointer(id) + k, value) }
 
 -- Makes room for at least need slots in an object's block (lists, maps).
 task ob_reserve(id: int, need: int) -> void {
@@ -801,6 +811,7 @@ task show_into(b: ByteBuffer, t: int, i: int, f: num, quoted: bool, depth: int) 
         b.write_byte(62)
     }
     else if t == T_BOUND { b.write_word("<bound task>") }
+    else if t == T_PIXELS { b.write_word("<PixelBuffer {ob_len(i)}>") }
     else if t == T_TYPE { b.write_word(nm_text[ty_name[i]]) }
     else if t == T_DOCTRINE { b.write_word(nm_text[dc_name[i]]) }
     else if t == T_NS { b.write_word(ns_name[i]) }
@@ -829,6 +840,7 @@ task type_name(t: int, i: int) -> word {
     if t == T_NUM { give back "num" }
     if t == T_WORD { give back "word" }
     if t == T_LIST { give back "List" }
+    if t == T_PIXELS { give back "PixelBuffer" }
     if t == T_MAP { give back "Map" }
     if t == T_TUPLE { give back "tuple" }
     if t == T_SOME { give back "maybe" }
@@ -860,7 +872,7 @@ task values_equal(t1: int, i1: int, f1: num, t2: int, i2: int, f2: num, depth: i
     if t1 == T_WORD { give back i1 == i2 or st_text[i1] == st_text[i2] }
     if i1 == i2 { give back true }
     if depth > 48 { give back false }
-    if t1 == T_FUNC or t1 == T_BOUND { give back false }
+    if t1 == T_FUNC or t1 == T_BOUND or t1 == T_PIXELS { give back false }
     if t1 == T_RANGE { give back ob_a(i1) == ob_a(i2) and ob_b(i1) == ob_b(i2) and ob_c(i1) == ob_c(i2) }
     if t1 == T_LIST or t1 == T_TUPLE or t1 == T_SOME or t1 == T_OK or t1 == T_ERR {
         pilot n = ob_len(i1)
@@ -4579,6 +4591,22 @@ task index_op() -> void {
         vs_i_set(a, ar_i(q))
         give back
     }
+    if t == T_PIXELS {
+        if vs_t(b) != T_INT {
+            curse("a PixelBuffer index must be an int")
+            give back
+        }
+        pilot k = vs_i(b)
+        if k < 0 or k >= ob_len(o) {
+            index_curse(k, ob_len(o), "PixelBuffer")
+            give back
+        }
+        pilot value = pixels_read(o, k)
+        sp -= 1
+        vs_t_set(a, T_INT)
+        vs_i_set(a, value)
+        give back
+    }
     if t == T_WORD {
         if vs_t(b) != T_INT {
             curse("a word index must be an int")
@@ -4625,6 +4653,24 @@ task set_index_op() -> void {
             give back
         }
         slot_set(ob_start(o) + k, vs_t(v), vs_i(v), vs_f(v))
+        sp -= 3
+        give back
+    }
+    if t == T_PIXELS {
+        if vs_t(b) != T_INT {
+            curse("a PixelBuffer index must be an int")
+            give back
+        }
+        pilot k = vs_i(b)
+        if k < 0 or k >= ob_len(o) {
+            index_curse(k, ob_len(o), "PixelBuffer")
+            give back
+        }
+        if vs_t(v) != T_INT or vs_i(v) < 0 or vs_i(v) >= FRAME_PALETTE_MAX {
+            curse("PixelBuffer cells must be palette indices (int 0..255)")
+            give back
+        }
+        pixels_write(o, k, vs_i(v))
         sp -= 3
         give back
     }
@@ -5914,6 +5960,11 @@ task vm_loop() -> int {
                         if tr == T_NUM { nr = ar_f(q) }
                     }
                 }
+                if ta == T_PIXELS and tb == T_INT and xb >= 0 and xb < ob_len(xa) {
+                    hit = true
+                    tr = T_INT
+                    xr = pixels_read(xa, xb)
+                }
                 if not hit {
                     if unfuse(a, b, depth) { index_op() }
                 }
@@ -5939,6 +5990,20 @@ task vm_loop() -> int {
                                 ar_i_set(q, vs_i(v))
                             }
                         }
+                    }
+                }
+                if c != 0 and ta == T_PIXELS and tb == T_INT and xb >= 0 and xb < ob_len(xa) {
+                    pilot mut value = 0 - 1
+                    if c >= IMM0 and c < LOCAL0 {
+                        value = c - IMM_ZERO
+                    } else {
+                        pilot mut v = c
+                        if c >= LOCAL0 { v = fbase + c - LOCAL0 }
+                        if vs_t(v) == T_INT { value = vs_i(v) }
+                    }
+                    if value >= 0 and value < FRAME_PALETTE_MAX {
+                        hit = true
+                        pixels_write(xa, xb, value)
                     }
                 }
                 if not hit { set_index_slow(a, b, c, depth) }
@@ -6928,7 +6993,7 @@ pilot mut gc_work: List<int> = []
 pilot mut gc_runs = 0
 
 task is_object_tag(t: int) -> bool {
-    give back (t >= T_LIST and t <= T_FUNC) or t == T_RANGE or t == T_BOUND or t == T_UPV
+    give back (t >= T_LIST and t <= T_FUNC) or t == T_RANGE or t == T_BOUND or t == T_UPV or t == T_PIXELS
 }
 
 task gc_mark_value(t: int, i: int) -> void {
@@ -6961,7 +7026,7 @@ task gc_scan(id: int) -> void {
         if ob_c(id) == 0 { gc_mark_value(ar_t(s), ar_i(s)) }
         give back
     }
-    if k == T_RANGE { give back }
+    if k == T_RANGE or k == T_PIXELS { give back }
     for each q in 0..ob_len(id) { gc_mark_value(ar_t(s + q), ar_i(s + q)) }
 }
 
@@ -7105,6 +7170,9 @@ task def_global(name: word, code: int, arity: int) -> void {
 fixed pilot NAT_LIST_PUSH = 402
 -- Native graphics operations are opt-in and share the VM dispatch table.
 fixed pilot NAT_GFX_BLIT = 1300
+fixed pilot NAT_GFX_BUFFER = 1301
+fixed pilot NAT_PIXELS_LENGTH = 1302
+fixed pilot NAT_PIXELS_FILL = 1303
 
 task def_method(tag: int, name: word, code: int, arity: int) -> void {
     -- arity counts the receiver
@@ -7324,6 +7392,7 @@ task native_dispatch(code: int, a0: int, argc: int) -> void {
     else if code < 1000 { nat_time(code) }
     else if code < 1100 { nat_json(code) }
     else if code == NAT_GFX_BLIT { nat_gfx_blit() }
+    else if code >= NAT_GFX_BUFFER and code <= NAT_PIXELS_FILL { nat_gfx_buffer(code) }
     else { nat_io(code) }
 }
 
@@ -7354,7 +7423,7 @@ task nat_core(code: int) -> void {
             pilot t = at_t(0)
             pilot i = at_i(0)
             if t == T_WORD { ret_int(utf8_len(st_text[i])) }
-            else if t == T_LIST or t == T_TUPLE { ret_int(ob_len(i)) }
+            else if t == T_LIST or t == T_TUPLE or t == T_PIXELS { ret_int(ob_len(i)) }
             else if t == T_MAP { ret_int(ob_c(i)) }
             else {
                 pilot tn = type_name(t, i)
@@ -8518,13 +8587,77 @@ task nat_time(code: int) -> void {
 
 -- ── optional native indexed graphics ─────────────────────────────────────
 -- Bounds are shared with the indexed presentation API. A blit operates on
--- existing VM cells, never allocates a new list, and cannot grow either list.
+-- existing list cells or packed bytes; it never grows either operand.
 -- A transparent index of -1 means opaque; otherwise it is a palette index.
 fixed pilot BLIT_OPAQUE = 0 - 1
 
+-- The byte allocation is charged in arena cells, and initialization/fill
+-- count as native work. Refuse before any allocation or write when the
+-- remaining budget is insufficient.
+task gfx_charge(work: int) -> bool {
+    if budget_steps > 0 {
+        if steps_left < work {
+            curse("Out of steps: the host's budget ran dry.")
+            give back false
+        }
+        steps_left -= work
+    }
+    give back true
+}
+
+task nat_gfx_buffer(code: int) -> void {
+    if code == NAT_GFX_BUFFER {
+        if not need_t("gfx::buffer", 0, T_INT, "an int") or not need_t("gfx::buffer", 1, T_INT, "an int") { give back }
+        pilot n = at_i(0)
+        pilot value = at_i(1)
+        if n < 0 or n > FRAME_MAX_PIXELS {
+            curse("gfx::buffer: invalid length")
+            give back
+        }
+        if value < 0 or value >= FRAME_PALETTE_MAX {
+            curse("gfx::buffer: initial index must be int 0..255")
+            give back
+        }
+        pilot cap = (n + PIXELS_CELL_BYTES - 1) / PIXELS_CELL_BYTES
+        if not gfx_charge(n) { give back }
+        -- Only this new native allocation path does an eager budget check;
+        -- existing list GC and budget behavior remain unchanged.
+        if budget_cells > 0 and ar_len + cap > budget_cells {
+            gc_collect()
+            if vm_status == FKS_CURSED { give back }
+            if ar_len + cap > budget_cells {
+                curse("Out of memory: PixelBuffer would exceed the host's cell budget.")
+                give back
+            }
+        }
+        pilot id = ob_new(T_PIXELS, cap)
+        ob_len_set(id, n)
+        if n > 0 { memset(pixels_pointer(id), value, n) }
+        ret_v(T_PIXELS, id, 0.0)
+        give back
+    }
+    if not need_t("PixelBuffer", 0, T_PIXELS, "a PixelBuffer") { give back }
+    pilot id = at_i(0)
+    if code == NAT_PIXELS_LENGTH {
+        ret_int(ob_len(id))
+        give back
+    }
+    if not need_t("PixelBuffer.fill", 1, T_INT, "an int") { give back }
+    pilot value = at_i(1)
+    if value < 0 or value >= FRAME_PALETTE_MAX {
+        curse("PixelBuffer.fill: index must be int 0..255")
+        give back
+    }
+    pilot n = ob_len(id)
+    if not gfx_charge(n) { give back }
+    if n > 0 { memset(pixels_pointer(id), value, n) }
+}
+
 task nat_gfx_blit() -> void {
-    if not need_t("gfx::blit", 0, T_LIST, "a destination list") { give back }
-    if not need_t("gfx::blit", 3, T_LIST, "a source list") { give back }
+    pilot dt = at_t(0)
+    pilot st = at_t(3)
+    if dt != T_LIST and dt != T_PIXELS { arg_curse("gfx::blit", 0, "a destination list or PixelBuffer") give back }
+    if st != T_LIST and st != T_PIXELS { arg_curse("gfx::blit", 3, "a source list or PixelBuffer") give back }
     for each k in 1..nargc {
         if k != 3 and not need_t("gfx::blit", k, T_INT, "an int") { give back }
     }
@@ -8538,7 +8671,7 @@ task nat_gfx_blit() -> void {
     pilot y = at_i(7)
     pilot transparent = at_i(8)
     if dst == src {
-        curse("gfx::blit: destination and source must be distinct lists")
+        curse("gfx::blit: destination and source must be distinct lists or buffers")
         give back
     }
     if not fks_frame_dimensions_ok(dw, dh, 1) or not fks_frame_dimensions_ok(sw, sh, 1) {
@@ -8577,33 +8710,65 @@ task nat_gfx_blit() -> void {
     -- Charge each validated cell and candidate copy against the same budget
     -- as interpreted instructions, before any write. Native operations must
     -- not circumvent the host's per-run instruction limit.
-    pilot work = sn + 2 * cw * ch
-    if budget_steps > 0 {
-        if steps_left < work {
-            curse("Out of steps: the host's budget ran dry.")
-            give back
-        }
-        steps_left -= work
-    }
+    pilot mut work = cw * ch
+    if dt == T_LIST { work += cw * ch }
+    if st == T_LIST { work += sn }
+    if not gfx_charge(work) { give back }
     pilot dp = ob_start(dst)
     pilot spx = ob_start(src)
     -- Validate the complete sprite and every destination cell in the clipped
     -- rectangle before mutation. The unrelated framebuffer is untouched;
     -- gfx::present separately validates the entire framebuffer.
-    for each row in 0..ch {
-        pilot b = dp + (dy + row) * dw + dx
-        for each col in 0..cw {
-            if ar_t(b + col) != T_INT or ar_i(b + col) < 0 or ar_i(b + col) >= FRAME_PALETTE_MAX {
-                curse("gfx::blit: destination cells must be palette indices (int 0..255)")
+    if dt == T_LIST {
+        for each row in 0..ch {
+            pilot b = dp + (dy + row) * dw + dx
+            for each col in 0..cw {
+                if ar_t(b + col) != T_INT or ar_i(b + col) < 0 or ar_i(b + col) >= FRAME_PALETTE_MAX {
+                    curse("gfx::blit: destination cells must be palette indices (int 0..255)")
+                    give back
+                }
+            }
+        }
+    }
+    if st == T_LIST {
+        for each k in 0..sn {
+            if ar_t(spx + k) != T_INT or ar_i(spx + k) < 0 or ar_i(spx + k) >= FRAME_PALETTE_MAX {
+                curse("gfx::blit: source cells must be palette indices (int 0..255)")
                 give back
             }
         }
     }
-    for each k in 0..sn {
-        if ar_t(spx + k) != T_INT or ar_i(spx + k) < 0 or ar_i(spx + k) >= FRAME_PALETTE_MAX {
-            curse("gfx::blit: source cells must be palette indices (int 0..255)")
-            give back
+
+    -- Packed bytes have their index type/range invariant by construction.
+    -- Opaque packed-to-packed blits copy clipped rows directly, while mixed
+    -- storage and transparency preserve the same mutation/count semantics.
+    if dt == T_PIXELS and st == T_PIXELS and transparent == BLIT_OPAQUE {
+        for each row in 0..ch {
+            if cw > 0 { memcpy(pixels_pointer(dst) + (dy + row) * dw + dx, pixels_pointer(src) + (sy + row) * sw + sx, cw) }
         }
+        ret_int(cw * ch)
+        give back
+    }
+    if dt == T_PIXELS or st == T_PIXELS {
+        pilot mut written = 0
+        pilot mut a0 = spx
+        pilot mut b0 = dp
+        if st == T_PIXELS { a0 = pixels_pointer(src) }
+        if dt == T_PIXELS { b0 = pixels_pointer(dst) }
+        for each row in 0..ch {
+            pilot a = a0 + (sy + row) * sw + sx
+            pilot b = b0 + (dy + row) * dw + dx
+            for each col in 0..cw {
+                pilot mut value = 0
+                if st == T_PIXELS { value = ffi::read_u8(a + col) } else { value = ar_i(a + col) }
+                if value != transparent {
+                    if dt == T_PIXELS { ffi::write_u8(b + col, value) } else { ar_i_set(b + col, value) }
+                    written += 1
+                }
+            }
+        }
+        ret_int(written)
+        give back
     }
     pilot mut copied = 0
     for each row in 0..ch {
@@ -9303,6 +9468,11 @@ task fks_enable_gfx() -> void {
     if mt_find(OWN_NS + ns, name_id("blit")) < 0 {
         def_ns(ns, "blit", NAT_GFX_BLIT, 9)
     }
+    if mt_find(OWN_NS + ns, name_id("buffer")) < 0 {
+        def_ns(ns, "buffer", NAT_GFX_BUFFER, 2)
+        def_method(T_PIXELS, "length", NAT_PIXELS_LENGTH, 1)
+        def_method(T_PIXELS, "fill", NAT_PIXELS_FILL, 2)
+    }
 }
 
 task fks_host_modules(on: bool) -> void {
@@ -9543,7 +9713,8 @@ task fks_arg_indexed_rgba(indexed_arg: int, palette_arg: int, width: int, height
     if not fks_frame_dimensions_ok(width, height, scale) { give back false }
     pilot wide = width * scale
     pilot tall = height * scale
-    if vs_t(hc_base + indexed_arg) != T_LIST or vs_t(hc_base + palette_arg) != T_LIST { give back false }
+    pilot indexed_type = vs_t(hc_base + indexed_arg)
+    if (indexed_type != T_LIST and indexed_type != T_PIXELS) or vs_t(hc_base + palette_arg) != T_LIST { give back false }
     pilot pixels = vs_i(hc_base + indexed_arg)
     pilot palette = vs_i(hc_base + palette_arg)
     pilot count = ob_len(palette)
@@ -9553,15 +9724,25 @@ task fks_arg_indexed_rgba(indexed_arg: int, palette_arg: int, width: int, height
     for each k in 0..count {
         if ar_t(ps + k) != T_INT or ar_i(ps + k) < 0 or ar_i(ps + k) > FRAME_RGB_MAX { give back false }
     }
-    for each k in 0..(width * height) {
-        if ar_t(xs + k) != T_INT or ar_i(xs + k) < 0 or ar_i(xs + k) >= count { give back false }
+    pilot mut packed_base = 0
+    if indexed_type == T_PIXELS {
+        packed_base = pixels_pointer(pixels)
+        for each k in 0..(width * height) {
+            if ffi::read_u8(packed_base + k) >= count { give back false }
+        }
+    } else {
+        for each k in 0..(width * height) {
+            if ar_t(xs + k) != T_INT or ar_i(xs + k) < 0 or ar_i(xs + k) >= count { give back false }
+        }
     }
     out.reserve(wide * tall * FRAME_RGBA_BYTES)
     if out.status() != 0 { give back false }
     for each y in 0..height {
         repeat scale times {
             for each x in 0..width {
-                pilot rgb = ar_i(ps + ar_i(xs + y * width + x))
+                pilot mut index = 0
+                if indexed_type == T_PIXELS { index = ffi::read_u8(packed_base + y * width + x) } else { index = ar_i(xs + y * width + x) }
+                pilot rgb = ar_i(ps + index)
                 pilot r = (rgb >> 16) & 255
                 pilot g = (rgb >> 8) & 255
                 pilot b = rgb & 255
@@ -9579,6 +9760,61 @@ task fks_arg_indexed_rgba(indexed_arg: int, palette_arg: int, width: int, height
         out.clear()
         give back false
     }
+    give back true
+}
+
+-- Copy host-owned bytes into a VM-owned packed leaf. This is a return
+-- operation for normal suspended host tasks, not module/source requests.
+-- Refusals publish no packed value, do not alias the caller's ByteBuffer,
+-- and preserve the paused task unless an existing VM GC error occurs.
+task fks_return_pixel_buffer(bytes: ByteBuffer) -> bool {
+    if vm_status != FKS_HOST or hc_kind != 0 {
+        api_error = "fks_return_pixel_buffer requires a paused host task"
+        give back false
+    }
+    ret_nobody()
+    if ns_of("gfx") < 0 or mt_find(OWN_BUILTIN + T_PIXELS, name_id("fill")) < 0 {
+        api_error = "fks_return_pixel_buffer requires fks_enable_gfx"
+        give back false
+    }
+    if bytes.status() != 0 {
+        api_error = "fks_return_pixel_buffer: ByteBuffer has an error"
+        give back false
+    }
+    pilot n = bytes.length()
+    if n < 0 or n > FRAME_MAX_PIXELS {
+        api_error = "fks_return_pixel_buffer: invalid length"
+        give back false
+    }
+    pilot cap = (n + PIXELS_CELL_BYTES - 1) / PIXELS_CELL_BYTES
+    if budget_steps > 0 and steps_left < n {
+        api_error = "Out of steps: pixel asset exceeds the host's remaining budget."
+        give back false
+    }
+    if budget_cells > 0 and ar_len + cap > budget_cells {
+        gc_collect()
+        if vm_status == FKS_CURSED {
+            set_error_from_vm()
+            give back false
+        }
+        if ar_len + cap > budget_cells {
+            api_error = "Out of memory: pixel asset would exceed the host's cell budget."
+            give back false
+        }
+    }
+    if budget_steps > 0 { steps_left -= n }
+    pilot id = ob_new(T_PIXELS, cap)
+    ob_len_set(id, n)
+    pilot ptr = pixels_pointer(id)
+    for each k in 0..n {
+        pilot value = bytes.byte_at(k)
+        if value < 0 or value >= FRAME_PALETTE_MAX or bytes.status() != 0 {
+            api_error = "fks_return_pixel_buffer: invalid ByteBuffer read"
+            give back false
+        }
+        ffi::write_u8(ptr + k, value)
+    }
+    ret_v(T_PIXELS, id, 0.0)
     give back true
 }
 

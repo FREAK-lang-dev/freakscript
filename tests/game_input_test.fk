@@ -1,0 +1,131 @@
+use self::game::{game_load, game_step, game_set_key, game_repeat_key, game_clear_keys, game_focus_lost, game_set_mouse_position, game_set_mouse_button, game_add_mouse_scroll, game_error}
+use std::test::{test_assert}
+
+fixed pilot TEST_WIDTH = 4
+fixed pilot TEST_HEIGHT = 2
+fixed pilot TEST_SCALE = 3
+fixed pilot RGBA_BYTES = 4
+
+task read_fixture() -> word {
+    pilot r = fs::read_checked("tests/game_input_script.fks")
+    pilot mut source = ""
+    pilot mut error = ""
+    check result r {
+        ok(v) -> { source = v }
+        err(e) -> { error = e }
+    }
+    test_assert("input fixture read", error == "" and source != "")
+    give back source
+}
+task color_at(buf: ByteBuffer, logical_column: int) -> int {
+    pilot offset = logical_column * TEST_SCALE * RGBA_BYTES
+    give back buf.byte_at(offset) * 65536 + buf.byte_at(offset + 1) * 256 + buf.byte_at(offset + 2)
+}
+task snapshot(out: ByteBuffer, label: word, keys: int, buttons: int, x: int, y: int, scroll: int) -> void {
+    pilot status = game_step(16, out)
+    if status != 0 { say_err(game_error()) }
+    test_assert(label + ": frame accepted", status == 0 and out.length() == TEST_WIDTH * TEST_HEIGHT * TEST_SCALE * TEST_SCALE * RGBA_BYTES)
+    test_assert(label + ": key flags", color_at(out, 0) == keys)
+    test_assert(label + ": mouse flags and validity", color_at(out, 1) == buttons)
+    test_assert(label + ": mouse logical coordinates", color_at(out, 2) == (x+1)*256+y+1)
+    test_assert(label + ": accumulated scroll", color_at(out, 3) == scroll+1024)
+}
+
+task main() {
+    pilot source = read_fixture()
+    pilot out = ByteBuffer::new()
+    game_clear_keys()
+    game_focus_lost()
+    test_assert("inactive host refuses keys", not game_set_key("left", true) and not game_repeat_key("left"))
+    test_assert("inactive host refuses coordinates", not game_set_mouse_position(0,0))
+    test_assert("inactive host refuses buttons", not game_set_mouse_button("left", true))
+    test_assert("inactive host refuses wheel", not game_add_mouse_scroll(1))
+    test_assert("load", game_load("input.fks", source, TEST_WIDTH, TEST_HEIGHT, TEST_SCALE))
+    snapshot(out, "initial", 0, 0, -1, -1, 0)
+    test_assert("unknown key rejected", not game_set_key("invalid", true) and not game_repeat_key("invalid"))
+    test_assert("unknown button rejected", not game_set_mouse_button("invalid", true))
+    test_assert("unknown pointer press refused", not game_set_mouse_button("left", true))
+    test_assert("unknown pointer scroll refused", not game_add_mouse_scroll(1))
+    test_assert("first down", game_set_key("left", true))
+    test_assert("duplicate down", game_set_key("left", true))
+    snapshot(out, "press edge", 3, 0, -1, -1, 0)
+    test_assert("repeat across frames", game_set_key("left", true))
+    snapshot(out, "held, no repeat edge", 1, 0, -1, -1, 0)
+    test_assert("release", game_set_key("left", false))
+    test_assert("duplicate release", game_set_key("left", false))
+    snapshot(out, "release edge", 4, 0, -1, -1, 0)
+    snapshot(out, "edges clear", 0, 0, -1, -1, 0)
+    test_assert("native repeat restores held without a press", game_repeat_key("left"))
+    snapshot(out, "native repeat without prior held", 1, 0, -1, -1, 0)
+    test_assert("repeat remains held", game_repeat_key("left"))
+    snapshot(out, "native repeat without press across frame", 1, 0, -1, -1, 0)
+    test_assert("release restored state", game_set_key("left", false))
+    snapshot(out, "release after native repeat", 4, 0, -1, -1, 0)
+    test_assert("quick tap down", game_set_key("left", true))
+    test_assert("quick tap up", game_set_key("left", false))
+    snapshot(out, "quick tap retains both edges", 6, 0, -1, -1, 0)
+    test_assert("key down", game_set_key("left", true))
+    snapshot(out, "held setup", 3, 0, -1, -1, 0)
+    test_assert("release/press in same frame", game_set_key("left", false) and game_set_key("left", true))
+    test_assert("independent tab press", game_set_key("tab", true))
+    snapshot(out, "both edges with final held", 31, 0, -1, -1, 0)
+    game_clear_keys()
+    snapshot(out, "clear keys synthesizes releases", 36, 0, -1, -1, 0)
+
+    test_assert("first coordinate", game_set_mouse_position(0,0))
+    snapshot(out, "first coordinate", 0, 512, 0, 0, 0)
+    test_assert("scale rounds down", game_set_mouse_position(2,2))
+    snapshot(out, "physical pixel within logical cell", 0, 512, 0, 0, 0)
+    test_assert("scale next cell", game_set_mouse_position(3,3))
+    snapshot(out, "next logical cell", 0, 512, 1, 1, 0)
+    test_assert("right/bottom inclusive last physical pixel", game_set_mouse_position(11,5))
+    snapshot(out, "last logical pixel", 0, 512, 3, 1, 0)
+    test_assert("right exclusive", not game_set_mouse_position(12,5))
+    snapshot(out, "right edge outside", 0, 0, -1, -1, 0)
+    test_assert("bottom exclusive", not game_set_mouse_position(11,6))
+    snapshot(out, "bottom edge outside", 0, 0, -1, -1, 0)
+    test_assert("negative x", not game_set_mouse_position(-1,0))
+    test_assert("negative y", not game_set_mouse_position(0,-1))
+    test_assert("huge coordinates", not game_set_mouse_position(9223372036854775807,0))
+    snapshot(out, "invalid physical coordinates", 0, 0, -1, -1, 0)
+
+    test_assert("move inside", game_set_mouse_position(7,4))
+    test_assert("left press", game_set_mouse_button("left", true))
+    test_assert("duplicate left down", game_set_mouse_button("left", true))
+    test_assert("right tap", game_set_mouse_button("right", true) and game_set_mouse_button("right", false))
+    test_assert("middle press", game_set_mouse_button("middle", true))
+    test_assert("mixed scroll", game_add_mouse_scroll(4) and game_add_mouse_scroll(-1))
+    snapshot(out, "simultaneous independent buttons and wheel", 0, 512+3+48+192, 2, 1, 3)
+    snapshot(out, "held buttons, transient edges and wheel cleared", 0, 512+1+64, 2, 1, 0)
+    test_assert("move outside", not game_set_mouse_position(-1,0))
+    test_assert("no fresh outside press", not game_set_mouse_button("right", true))
+    test_assert("outside release accepted", game_set_mouse_button("left", false))
+    test_assert("duplicate outside release", game_set_mouse_button("left", false))
+    test_assert("outside scroll rejected", not game_add_mouse_scroll(4))
+    snapshot(out, "outside release and middle held", 0, 64+4, -1, -1, 0)
+    test_assert("back inside", game_set_mouse_position(0,0))
+    test_assert("middle release then press", game_set_mouse_button("middle", false) and game_set_mouse_button("middle", true))
+    snapshot(out, "middle release and press both latched", 0, 512+64+128+256, 0, 0, 0)
+    test_assert("scroll positive saturation", game_add_mouse_scroll(9223372036854775807) and game_add_mouse_scroll(1))
+    snapshot(out, "positive bound", 0, 512+64, 0, 0, 1024)
+    test_assert("scroll negative saturation", game_add_mouse_scroll(-9223372036854775807) and game_add_mouse_scroll(-1))
+    snapshot(out, "negative bound", 0, 512+64, 0, 0, -1024)
+    test_assert("key and mouse press before focus loss", game_set_key("left", true) and game_set_mouse_button("left", true))
+    game_focus_lost()
+    snapshot(out, "focus loss releases held and preserves pending press", 6, 6+256, -1, -1, 0)
+    snapshot(out, "focus releases clear after frame", 0, 0, -1, -1, 0)
+    test_assert("input before new load", game_set_key("left", true) and game_set_mouse_position(2,2) and game_set_mouse_button("right", true))
+    test_assert("reload resets held and pending events", game_load("input.fks", source, TEST_WIDTH, TEST_HEIGHT, TEST_SCALE))
+    snapshot(out, "new game cleared input", 0, 0, -1, -1, 0)
+
+    test_assert("bad key type load", game_load("bad.fks", "task frame(w,h,dt) \{ input::pressed(1) give back true \}", 1,1,1))
+    test_assert("bad key type refused", game_step(16,out) == 2 and out.length() == 0 and game_error().contains("key name"))
+    test_assert("bad mouse button load", game_load("bad.fks", "task frame(w,h,dt) \{ input::mouse_released(\"side\") give back true \}", 1,1,1))
+    test_assert("unknown mouse button refused", game_step(16,out) == 2 and out.length() == 0 and game_error().contains("unknown mouse button"))
+    test_assert("bad coordinate arity load", game_load("bad.fks", "task frame(w,h,dt) \{ input::mouse_x(1) give back true \}", 1,1,1))
+    test_assert("bad coordinate arity refused", game_step(16,out) == 2 and out.length() == 0)
+    test_assert("stop load", game_load("stop.fks", "task frame(w,h,dt) => false", 1,1,1))
+    test_assert("stop callback", game_step(16,out) == 1 and out.length() == 0)
+    test_assert("stopped input refuses", not game_set_key("left", true) and not game_set_mouse_position(0,0) and not game_set_mouse_button("left", true) and not game_add_mouse_scroll(1))
+    out.release()
+}

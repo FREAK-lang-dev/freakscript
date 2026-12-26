@@ -107,3 +107,24 @@ jobs:
           freak build --O2 "--link=$RUNNER_TEMP/waveout-mock.o" "--link=$RUNNER_TEMP/probe-device.o" -o "$RUNNER_TEMP/fks-probe-mock"
           cd ../..
           python3 tests/probe_smoke.py "$RUNNER_TEMP/fks-probe-mock"
+
+      - name: Optional indexed PNG packer conformance
+        run: |
+          set -eu
+          # Optional test-only dependency. Pin the exact upstream archive,
+          # not an ambient system zlib or a mutable registry version.
+          zver=1.4
+          archive="$RUNNER_TEMP/zlib-$zver.tar.gz"
+          curl -fsSL "https://zlib.net/fossils/zlib-$zver.tar.gz" -o "$archive"
+          printf '%s  %s\n' 02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584 "$archive" | sha256sum -c -
+          tar xzf "$archive" -C "$RUNNER_TEMP"
+          zdir="$RUNNER_TEMP/zlib-$zver"
+          cd examples/png-pack
+          mkdir -p build
+          for f in adler32 crc32 inflate inftrees inffast zutil uncompr; do
+            cc -O2 -I"$zdir" -c "$zdir/$f.c" -o "build/$f.o"
+          done
+          ar rcs build/libfks-z.a build/adler32.o build/crc32.o build/inflate.o build/inftrees.o build/inffast.o build/zutil.o build/uncompr.o
+          cc -std=c11 -O2 -Wall -Wextra -Werror -I"$RUNNER_TEMP/freak/freak/runtime" -I"$zdir" -c native/zlib_bridge.c -o build/zlib_bridge.o
+          freak build --O2 --link=build/zlib_bridge.o --link=build/libfks-z.a -o build/fks-png-pack
+          python3 test_png.py build/fks-png-pack ../game-headless/src/main

@@ -1,0 +1,44 @@
+use self::sprite::{sprite_reset, sprite_add, sprite_crop_json, sprite_crop_bytes, sprite_write_u32}
+use self::game::{game_load, game_step, game_sprite_add, game_error}
+use std::test::{test_assert}
+
+task main() {
+    pilot a = ByteBuffer::new()
+    a.write_word("FKS1")
+    sprite_write_u32(a, 3)
+    sprite_write_u32(a, 2)
+    sprite_write_u32(a, 3)
+    sprite_write_u32(a, 0)
+    for each v in [0,0,0,255,0,0,0,255,0,0,1,2,2,1,0] { a.write_byte(v) }
+    sprite_reset()
+    test_assert("sheet admitted", sprite_add("test", a))
+    test_assert("no duplicate", not sprite_add("test", a))
+    test_assert("exact crop", sprite_crop_json("test", 1, 0, 2, 2) == "[2,2,0,[0,16711680,65280],[1,2,1,0]]")
+    test_assert("bounds checked", sprite_crop_json("test", 2, 0, 2, 1) == "")
+    test_assert("negative crop refused", sprite_crop_json("test", 0 - 1, 0, 1, 1) == "")
+    test_assert("huge crop refused", sprite_crop_json("test", 9223372036854775807, 0, 1, 1) == "")
+    test_assert("unknown sheet refused", sprite_crop_json("no", 0, 0, 1, 1) == "")
+    a.set_byte(34, 3)
+    test_assert("bad palette index refused", not sprite_add("bad", a))
+    test_assert("source mutation does not change retained sheet", sprite_crop_json("test", 1, 0, 2, 2) == "[2,2,0,[0,16711680,65280],[1,2,1,0]]")
+    a.set_byte(34, 0)
+    pilot packed = ByteBuffer::new()
+    test_assert("exact packed crop", sprite_crop_bytes("test",1,0,2,2,packed) and packed.length() == 4 and packed.byte_at(0) == 1 and packed.byte_at(1) == 2 and packed.byte_at(2) == 1 and packed.byte_at(3) == 0)
+    test_assert("failed packed crop empties output", not sprite_crop_bytes("test",9,0,1,1,packed) and packed.length() == 0)
+    packed.release()
+    pilot out = ByteBuffer::new()
+    pilot source = "pilot mut n = 0\ntask frame(w,h,dt) \{\n n += 1\n pilot crop = asset::crop(\"test\",1,0,2,2)\n assert(crop[0] == 2 and crop[1] == 2 and crop[2] == 0)\n pilot dst = [0,0,0,0]\n assert(gfx::blit(dst,2,2,crop[4],2,2,0,0,crop[2]) == 3)\n gfx::present(dst,crop[3])\n give back true\n\}\n"
+    test_assert("game load", game_load("sprite.fks", source, 2, 2, 1))
+    test_assert("explicit sprite admit", game_sprite_add("test", a))
+    test_assert("crop and direct blit", game_step(16, out) == 0)
+    test_assert("RGBA strict exact size", out.length() == 16)
+    test_assert("red green red transparent black", out.byte_at(0) == 255 and out.byte_at(5) == 255 and out.byte_at(8) == 255 and out.byte_at(12) == 0 and out.byte_at(15) == 255)
+    test_assert("no stale sprites across reset", game_load("sprite2.fks", source, 2, 2, 1) and game_step(16, out) == 2 and out.length() == 0 and game_error().contains("sprite crop"))
+    pilot packed_source = "pilot mut src = nobody\ntask frame(w,h,dt) \{\n src = asset::pixels(\"test\",1,0,2,2)\n assert(type_of(src)==\"PixelBuffer\" and src.length()==4 and src[0]==1 and src[1]==2 and src[2]==1 and src[3]==0)\n pilot dst = gfx::buffer(w*h,0)\n assert(gfx::blit(dst,w,h,src,2,2,0,0,0)==3)\n gfx::present(dst,[0,16711680,65280])\n give back true\n\}\n"
+    test_assert("packed host game load", game_load("packed-sprite.fks", packed_source, 2, 2, 1))
+    test_assert("packed host game admit", game_sprite_add("test", a))
+    test_assert("packed host game blit", game_step(16,out)==0 and out.length()==16 and out.byte_at(0)==255 and out.byte_at(5)==255 and out.byte_at(8)==255 and out.byte_at(12)==0 and out.byte_at(15)==255)
+    test_assert("packed host frame repeats", game_step(16,out)==0)
+    out.release()
+    a.release()
+}

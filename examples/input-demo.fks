@@ -1,0 +1,54 @@
+-- Optional manual device probe. Mouse moves the marker, left click or
+-- Space changes its color once per press, right hold brightens it.
+-- Without a known in-bounds mouse position, arrows move the marker.
+pilot mut pixels = []
+pilot palette = [1318963, 15197857, 16400479, 8050669, 16645629]
+pilot mut hue = 1
+pilot mut x = 0
+pilot mut y = 0
+pilot mut previous_x = -1
+pilot mut previous_y = -1
+
+task paint_marker(w, h, cx, cy, color) {
+    for each dy in -2..3 {
+        for each dx in -2..3 {
+            pilot px = cx + dx
+            pilot py = cy + dy
+            if px >= 0 and py >= 0 and px < w and py < h {
+                pixels[py*w + px] = color
+            }
+        }
+    }
+}
+
+task frame(w,h,dt) {
+    if input::pressed("escape") { give back false }
+    if pixels.length() != w*h {
+        pixels = []
+        repeat w*h times { pixels.push(0) }
+        x = w/2
+        y = h/2
+        previous_x = -1
+        previous_y = -1
+    }
+    if previous_x >= 0 { paint_marker(w,h,previous_x,previous_y,0) }
+    if input::mouse_inside() {
+        x = input::mouse_x()
+        y = input::mouse_y()
+    } else {
+        if input::down("left") and x > 0 { x -= 1 }
+        if input::down("right") and x < w-1 { x += 1 }
+        if input::down("up") and y > 0 { y -= 1 }
+        if input::down("down") and y < h-1 { y += 1 }
+    }
+    if input::pressed("space") or input::mouse_pressed("left") { hue = hue % 3 + 1 }
+    if input::mouse_scroll() > 0 { hue = hue % 3 + 1 }
+    if input::mouse_scroll() < 0 { hue = (hue + 1) % 3 + 1 }
+    pilot mut color = hue
+    if input::mouse_down("right") { color = 4 }
+    paint_marker(w,h,x,y,color)
+    previous_x = x
+    previous_y = y
+    gfx::present(pixels,palette)
+    give back true
+}

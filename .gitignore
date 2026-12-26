@@ -13,3 +13,5 @@ examples/game-window/waveout.o
 examples/audio-probe/src/main
 examples/audio-probe/src/main.exe
 examples/audio-probe/waveout.o
+
+examples/png-pack/build/

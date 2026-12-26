@@ -1,6 +1,7 @@
 -- Optional single-VM game host. No platform graphics or audio device dependency.
 -- Only this module owns the script VM while a game is loaded.
-use self::core::{fks_enable_gfx, fks_reset, fks_load, fks_run, fks_call, fks_resume, fks_push_int, fks_host_task, fks_host_modules, fks_grant, fks_set_budget, fks_error, fks_host_name, fks_arg_count, fks_arg_type, fks_arg_word, fks_arg_int, fks_arg_num, fks_arg_bool, fks_arg_indexed_rgba, fks_frame_dimensions_ok, fks_return_nobody, fks_return_int, fks_return_bool, fks_result_type, fks_result_bool, fks_heap_cells, fks_collect}
+use self::core::{fks_enable_gfx, fks_reset, fks_load, fks_run, fks_call, fks_resume, fks_push_int, fks_host_task, fks_host_modules, fks_grant, fks_set_budget, fks_error, fks_host_name, fks_arg_count, fks_arg_type, fks_arg_word, fks_arg_int, fks_arg_num, fks_arg_bool, fks_arg_indexed_rgba, fks_frame_dimensions_ok, fks_return_nobody, fks_return_int, fks_return_bool, fks_return_json, fks_return_pixel_buffer, fks_result_type, fks_result_bool, fks_heap_cells, fks_collect}
+use self::sprite::{sprite_reset, sprite_add, sprite_add_file, sprite_crop_json, sprite_crop_bytes, sprite_crop_budget}
 use self::audio::{audio_reset, audio_load_wav, audio_play_volume, audio_playing, audio_stop, audio_stop_all, audio_active, audio_mix, audio_sample_rate, audio_frame_bytes, audio_wav_limit}
 
 -- Per-frame work limits, not security isolation. A host call is also bounded
@@ -11,6 +12,9 @@ fixed pilot GAME_DEPTH_BUDGET = 128
 fixed pilot GAME_HOST_CALL_BUDGET = 4096
 -- A pause/debugger stall is not a request for a huge physics step.
 fixed pilot GAME_MAX_DELTA_MS = 250
+-- Scroll deltas accumulate in signed wheel steps, saturating at this
+-- per-frame bound to keep adversarial host inputs out of integer overflow.
+fixed pilot GAME_SCROLL_LIMIT = 1024
 
 pilot mut game_active = false
 pilot mut game_why = ""
@@ -18,8 +22,19 @@ pilot mut game_w = 0
 pilot mut game_h = 0
 pilot mut game_scale = 1
 -- Stable logical key names. A platform adapter translates native key events.
-pilot game_keys = ["left", "right", "up", "down", "space", "escape", "enter", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"]
+pilot game_keys = ["left", "right", "up", "down", "space", "escape", "enter", "tab", "backspace", "delete", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"]
 pilot mut game_held: List<bool> = []
+pilot mut game_pressed: List<bool> = []
+pilot mut game_released: List<bool> = []
+pilot game_mouse_buttons = ["left", "right", "middle"]
+pilot mut game_mouse_held: List<bool> = []
+pilot mut game_mouse_pressed: List<bool> = []
+pilot mut game_mouse_released: List<bool> = []
+-- -1 means no in-bounds client coordinate is known. A host supplies
+-- physical client pixels; scripts observe logical framebuffer pixels.
+pilot mut game_mouse_x = -1
+pilot mut game_mouse_y = -1
+pilot mut game_mouse_scroll = 0
 pilot mut game_audio_names: List<word> = []
 pilot mut game_audio_clips: List<int> = []
 
@@ -30,16 +45,128 @@ task game_key_index(name: word) -> int {
     give back 0 - 1
 }
 
-task game_clear_keys() -> void {
+task game_mouse_index(name: word) -> int {
+    for each k in 0..game_mouse_buttons.length() {
+        if game_mouse_buttons[k] == name { give back k }
+    }
+    give back 0 - 1
+}
+
+task game_reset_input() -> void {
     game_held.clear()
-    repeat game_keys.length() times { game_held.push(false) }
+    game_pressed.clear()
+    game_released.clear()
+    repeat game_keys.length() times {
+        game_held.push(false)
+        game_pressed.push(false)
+        game_released.push(false)
+    }
+    game_mouse_held.clear()
+    game_mouse_pressed.clear()
+    game_mouse_released.clear()
+    repeat game_mouse_buttons.length() times {
+        game_mouse_held.push(false)
+        game_mouse_pressed.push(false)
+        game_mouse_released.push(false)
+    }
+    game_mouse_x = -1
+    game_mouse_y = -1
+    game_mouse_scroll = 0
+}
+
+-- Called only after a frame finishes (or the game stops/refuses). Reads
+-- within the callback are non-consuming; both transitions can be true.
+task game_clear_input_edges() -> void {
+    for each k in 0..game_pressed.length() {
+        game_pressed[k] = false
+        game_released[k] = false
+    }
+    for each k in 0..game_mouse_pressed.length() {
+        game_mouse_pressed[k] = false
+        game_mouse_released[k] = false
+    }
+    game_mouse_scroll = 0
+}
+
+-- Existing embedding API now also synthesizes a release for each held key.
+-- Earlier press/release transitions in the same frame are preserved.
+task game_clear_keys() -> void {
+    for each k in 0..game_held.length() {
+        if game_held[k] { game_released[k] = true }
+        game_held[k] = false
+    }
+}
+
+task game_focus_lost() -> void {
+    game_clear_keys()
+    for each k in 0..game_mouse_held.length() {
+        if game_mouse_held[k] { game_mouse_released[k] = true }
+        game_mouse_held[k] = false
+    }
+    game_mouse_x = -1
+    game_mouse_y = -1
 }
 
 task game_set_key(name: word, down: bool) -> bool {
     if not game_active { give back false }
     pilot k = game_key_index(name)
     if k < 0 { give back false }
-    game_held[k] = down
+    if game_held[k] != down {
+        if down { game_pressed[k] = true }
+        else { game_released[k] = true }
+        game_held[k] = down
+    }
+    give back true
+}
+
+-- Native auto-repeat can restore held state after a focus/queue reset, but
+-- it is not evidence that a new physical press occurred.
+task game_repeat_key(name: word) -> bool {
+    if not game_active { give back false }
+    pilot k = game_key_index(name)
+    if k < 0 { give back false }
+    game_held[k] = true
+    give back true
+}
+
+-- Physical client coordinates are tested before division: negative values
+-- and the right/bottom exclusive edge never wrap or round into the canvas.
+-- False means inactive or outside; an outside event invalidates both axes.
+task game_set_mouse_position(x: int, y: int) -> bool {
+    if not game_active { give back false }
+    if x < 0 or y < 0 or x >= game_w * game_scale or y >= game_h * game_scale {
+        game_mouse_x = -1
+        game_mouse_y = -1
+        give back false
+    }
+    game_mouse_x = x / game_scale
+    game_mouse_y = y / game_scale
+    give back true
+}
+
+task game_set_mouse_button(name: word, down: bool) -> bool {
+    if not game_active { give back false }
+    pilot k = game_mouse_index(name)
+    if k < 0 { give back false }
+    -- Only a known in-canvas position can start a button press. A release
+    -- outside the canvas must still clear a previously held button.
+    if down and game_mouse_x < 0 { give back false }
+    if game_mouse_held[k] != down {
+        if down { game_mouse_pressed[k] = true }
+        else { game_mouse_released[k] = true }
+        game_mouse_held[k] = down
+    }
+    give back true
+}
+
+task game_add_mouse_scroll(delta: int) -> bool {
+    if not game_active or game_mouse_x < 0 { give back false }
+    pilot mut bounded = delta
+    if bounded > GAME_SCROLL_LIMIT { bounded = GAME_SCROLL_LIMIT }
+    if bounded < -GAME_SCROLL_LIMIT { bounded = -GAME_SCROLL_LIMIT }
+    game_mouse_scroll += bounded
+    if game_mouse_scroll > GAME_SCROLL_LIMIT { game_mouse_scroll = GAME_SCROLL_LIMIT }
+    if game_mouse_scroll < -GAME_SCROLL_LIMIT { game_mouse_scroll = -GAME_SCROLL_LIMIT }
     give back true
 }
 
@@ -47,6 +174,17 @@ task game_error() -> word { give back game_why }
 
 -- Only the native host explicitly admits assets. Scripts can name an admitted
 -- asset, but cannot load files or trigger blocking I/O during a frame.
+-- Explicit host-side indexed sheet admission; no script file I/O.
+task game_sprite_add(name: word, sheet: ByteBuffer) -> bool {
+    if not game_active { give back false }
+    give back sprite_add(name, sheet)
+}
+
+task game_sprite_add_file(name: word, path: word) -> bool {
+    if not game_active { give back false }
+    give back sprite_add_file(name, path)
+}
+
 task game_audio_find(name: word) -> int {
     for each k in 0..game_audio_names.length() {
         if game_audio_names[k] == name { give back game_audio_clips[k] }
@@ -100,6 +238,7 @@ task game_cell_budget_ok() -> bool {
 
 task game_fail(why: word, out: ByteBuffer) -> int {
     game_active = false
+    game_clear_input_edges()
     audio_stop_all()
     game_why = why
     out.clear_status()
@@ -110,6 +249,7 @@ task game_fail(why: word, out: ByteBuffer) -> int {
 task game_load(name: word, source: word, width: int, height: int, scale: int) -> bool {
     game_active = false
     audio_reset()
+    sprite_reset()
     game_audio_names.clear()
     game_audio_clips.clear()
     game_why = ""
@@ -120,7 +260,7 @@ task game_load(name: word, source: word, width: int, height: int, scale: int) ->
     game_w = width
     game_h = height
     game_scale = scale
-    game_clear_keys()
+    game_reset_input()
     fks_reset()
     fks_enable_gfx()
     -- This example host grants time only, and refuses module-loading requests.
@@ -130,6 +270,17 @@ task game_load(name: word, source: word, width: int, height: int, scale: int) ->
     fks_set_budget(GAME_STEP_BUDGET, GAME_CELL_BUDGET, GAME_DEPTH_BUDGET)
     fks_host_task("gfx", "present", 2)
     fks_host_task("input", "down", 1)
+    fks_host_task("input", "pressed", 1)
+    fks_host_task("input", "released", 1)
+    fks_host_task("input", "mouse_x", 0)
+    fks_host_task("input", "mouse_y", 0)
+    fks_host_task("input", "mouse_inside", 0)
+    fks_host_task("input", "mouse_down", 1)
+    fks_host_task("input", "mouse_pressed", 1)
+    fks_host_task("input", "mouse_released", 1)
+    fks_host_task("input", "mouse_scroll", 0)
+    fks_host_task("asset", "crop", 5)
+    fks_host_task("asset", "pixels", 5)
     fks_host_task("audio", "play", 3)
     fks_host_task("audio", "stop", 1)
     fks_host_task("audio", "playing", 1)
@@ -166,6 +317,7 @@ task game_step(delta_ms: int, out: ByteBuffer) -> int {
     pilot mut st = fks_call("frame", 3)
     pilot mut presented = false
     pilot mut calls = 0
+    pilot mut crop_remaining = sprite_crop_budget()
     repeat while st == 1 {
         calls += 1
         if calls > GAME_HOST_CALL_BUDGET { give back game_fail("too many host calls in a frame", out) }
@@ -177,11 +329,48 @@ task game_step(delta_ms: int, out: ByteBuffer) -> int {
             }
             presented = true
             fks_return_nobody()
-        } else if host == "input::down" {
-            if fks_arg_count() != 1 or fks_arg_type(0) != "word" { give back game_fail("input::down requires a key name", out) }
+        } else if host == "input::down" or host == "input::pressed" or host == "input::released" {
+            if fks_arg_count() != 1 or fks_arg_type(0) != "word" { give back game_fail(host + " requires a key name", out) }
             pilot k = game_key_index(fks_arg_word(0))
             if k < 0 { give back game_fail("unknown key name", out) }
-            fks_return_bool(game_held[k])
+            if host == "input::down" { fks_return_bool(game_held[k]) }
+            else if host == "input::pressed" { fks_return_bool(game_pressed[k]) }
+            else { fks_return_bool(game_released[k]) }
+        } else if host == "input::mouse_down" or host == "input::mouse_pressed" or host == "input::mouse_released" {
+            if fks_arg_count() != 1 or fks_arg_type(0) != "word" { give back game_fail(host + " requires a mouse button name", out) }
+            pilot k = game_mouse_index(fks_arg_word(0))
+            if k < 0 { give back game_fail("unknown mouse button name", out) }
+            if host == "input::mouse_down" { fks_return_bool(game_mouse_held[k]) }
+            else if host == "input::mouse_pressed" { fks_return_bool(game_mouse_pressed[k]) }
+            else { fks_return_bool(game_mouse_released[k]) }
+        } else if host == "input::mouse_x" or host == "input::mouse_y" or host == "input::mouse_inside" or host == "input::mouse_scroll" {
+            if fks_arg_count() != 0 { give back game_fail(host + " does not take arguments", out) }
+            if host == "input::mouse_x" { fks_return_int(game_mouse_x) }
+            else if host == "input::mouse_y" { fks_return_int(game_mouse_y) }
+            else if host == "input::mouse_scroll" { fks_return_int(game_mouse_scroll) }
+            else { fks_return_bool(game_mouse_x >= 0) }
+        } else if host == "asset::crop" or host == "asset::pixels" {
+            if fks_arg_count() != 5 or fks_arg_type(0) != "word" {
+                give back game_fail("sprite crop requires name, x, y, width, height", out)
+            }
+            for each k in 1..5 {
+                if fks_arg_type(k) != "int" { give back game_fail("sprite crop coordinates must be ints", out) }
+            }
+            pilot w = fks_arg_int(3)
+            pilot h = fks_arg_int(4)
+            if w <= 0 or h <= 0 or w > crop_remaining / h { give back game_fail("sprite crop exceeds frame crop budget", out) }
+            if host == "asset::crop" {
+                pilot payload = sprite_crop_json(fks_arg_word(0), fks_arg_int(1), fks_arg_int(2), w, h)
+                if payload == "" or not fks_return_json(payload) { give back game_fail("invalid or unadmitted sprite crop", out) }
+            } else {
+                pilot bytes = ByteBuffer::new()
+                pilot admitted = sprite_crop_bytes(fks_arg_word(0), fks_arg_int(1), fks_arg_int(2), w, h, bytes)
+                pilot mut published = false
+                if admitted { published = fks_return_pixel_buffer(bytes) }
+                bytes.release()
+                if not published { give back game_fail("invalid or unadmitted packed sprite crop", out) }
+            }
+            crop_remaining -= w * h
         } else if host == "audio::play" {
             if fks_arg_count() != 3 or fks_arg_type(0) != "word" or fks_arg_type(2) != "bool" {
                 give back game_fail("audio::play requires asset, volume and loop", out)
@@ -205,11 +394,13 @@ task game_step(delta_ms: int, out: ByteBuffer) -> int {
     if fks_result_type() != "bool" { give back game_fail("frame must return a bool", out) }
     if not fks_result_bool() {
         game_active = false
+        game_clear_input_edges()
         audio_stop_all()
         out.clear_status()
         out.clear()
         give back 1
     }
     if not presented { give back game_fail("frame returned true without presenting", out) }
+    game_clear_input_edges()
     give back 0
 }

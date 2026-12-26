@@ -1,0 +1,52 @@
+-- Optional report-only benchmark, not a timed acceptance gate.
+use self::game::{game_load, game_step}
+use self::core::{fks_collect, fks_heap_cells}
+use std::test::{test_assert}
+
+task read(path: word) -> word {
+    pilot r = fs::read_checked(path)
+    pilot mut source = ""
+    check result r {
+        ok(v) -> { source = v }
+        err(e) -> { say "read failed: {e}" }
+    }
+    give back source
+}
+task main() {
+    pilot w = 160
+    pilot h = 90
+    pilot frames = 100
+    pilot out = ByteBuffer::new()
+    pilot witness = ByteBuffer::new()
+    pilot mut first_frame = true
+    repeat 5 times with rep {
+        for each k in 0..2 {
+            pilot mode = (k + rep)%2
+            pilot mut path = "bench/list_frame.fks"
+            if mode == 1 { path = "bench/packed_frame.fks" }
+            test_assert("load", game_load(path,read(path),w,h,1))
+            test_assert("warmup", game_step(16,out)==0)
+            fks_collect()
+            pilot cells = fks_heap_cells()
+            pilot mut elapsed = 0
+            repeat frames times {
+                pilot started = time::monotonic_ns()
+                pilot st = game_step(16,out)
+                elapsed += time::monotonic_ns()-started
+                test_assert("step", st==0 and out.length()==w*h*4)
+                if first_frame {
+                    for each x in 0..out.length() { witness.write_byte(out.byte_at(x)) }
+                    first_frame = false
+                }
+                pilot mut same = out.length()==witness.length()
+                for each x in 0..out.length() {
+                    if out.byte_at(x)!=witness.byte_at(x) { same = false }
+                }
+                test_assert("exact frame bytes", same)
+            }
+            say "{rep},{mode},{frames},{elapsed},{cells}"
+        }
+    }
+    out.release()
+    witness.release()
+}

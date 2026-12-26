@@ -1,0 +1,164 @@
+use self::core::{fks_reset, fks_enable_gfx, fks_load, fks_run, fks_call, fks_push_int, fks_global_json, fks_set_global_json, fks_result_int, fks_error, fks_collect, fks_heap_cells, fks_set_budget, fks_host_task, fks_arg_indexed_rgba, fks_return_nobody, fks_resume}
+use self::game::{game_load, game_step}
+use std::test::{test_assert}
+
+task pixels_json(pixels: List<int>) -> word {
+    pilot mut b = ByteBuffer::new()
+    b.write_word("[")
+    for each k in 0..pixels.length() {
+        if k != 0 { b.write_word(",") }
+        b.write_word(pixels[k].to_word())
+    }
+    b.write_word("]")
+    pilot s = b.to_word()
+    b.release()
+    give back s
+}
+
+task call_ref(dw: int, dh: int, sw: int, sh: int, x: int, y: int, t: int, mode: int) -> int {
+    fks_push_int(dw)
+    fks_push_int(dh)
+    fks_push_int(sw)
+    fks_push_int(sh)
+    fks_push_int(x)
+    fks_push_int(y)
+    fks_push_int(t)
+    fks_push_int(mode)
+    give back fks_call("draw", 8)
+}
+
+task reference_case(dw: int, dh: int, sw: int, sh: int, x: int, y: int, t: int, mode: int) -> bool {
+    pilot mut dst: List<int> = []
+    pilot mut src: List<int> = []
+    repeat dw*dh times { dst.push(7) }
+    for each k in 0..(sw*sh) { src.push((k*19)%4) }
+    pilot src_original = pixels_json(src)
+    if not fks_set_global_json("dst", pixels_json(dst)) or not fks_set_global_json("src", src_original) { give back false }
+    pilot mut count = 0
+    for each row in 0..sh {
+        for each col in 0..sw {
+            pilot v = src[row*sw+col]
+            pilot dx = x+col
+            pilot dy = y+row
+            if dx >= 0 and dx < dw and dy >= 0 and dy < dh and v != t {
+                dst[dy*dw+dx] = v
+                count += 1
+            }
+        }
+    }
+    if call_ref(dw,dh,sw,sh,x,y,t,mode) != 0 { give back false }
+    give back fks_result_int() == count and fks_global_json("actual") == pixels_json(dst) and fks_global_json("source_after") == src_original
+}
+
+task main() {
+    fks_reset()
+    pilot sealed = fks_load("sealed.fks", "gfx::buffer(1,0)")
+    test_assert("ordinary script cannot access packed creation", not sealed or fks_run() == 2)
+    fks_reset()
+    fks_enable_gfx()
+    pilot code = "pilot mut dst = []\npilot mut src = []\npilot mut actual = []\npilot mut source_after = []\npilot mut buf = gfx::buffer(17,255)\npilot alias = buf\npilot mut held = nobody\n"
+    pilot mut functions = "task pack(p) \{ pilot packed = gfx::buffer(p.length(),0) for each k in 0..p.length() \{ packed[k] = p[k] \} give back packed \}\n"
+    functions = functions + "task unpack(p) \{ pilot mut xs = [] for each k in 0..p.length() \{ xs.push(p[k]) \} give back xs \}\n"
+    functions = functions + "task draw(dw,dh,sw,sh,x,y,t,mode) \{ pilot mut d = dst pilot mut s = src if mode == 1 or mode == 3 \{ d = pack(dst) \} if mode == 2 or mode == 3 \{ s = pack(src) \} pilot count = gfx::blit(d,dw,dh,s,sw,sh,x,y,t) actual = unpack(d) source_after = unpack(s) give back count \}\n"
+    functions = functions + "task basics() \{ assert(type_of(buf)==\"PixelBuffer\") assert(buf.length()==17 and len(buf)==17) assert(buf==alias and buf!=gfx::buffer(17,255)) assert(buf[16]==255) buf.fill(129) buf[16]=0 alias[0]=42 assert(buf[0]==42 and buf[15]==129 and alias[16]==0) assert(len(gfx::buffer(0,0))==0) give back 42 \}\n"
+    functions = functions + "task check() => buf[0]+buf[15]+buf[16]\ntask set_bad(v) \{ buf[0] = v \}\ntask bad_index(i) => buf[i]\ntask bad_fill(v) => buf.fill(v)\ntask bad_alias() => gfx::blit(buf,17,1,alias,17,1,0,0,-1)\n"
+    functions = functions + "task alloc(n,v) \{ held = gfx::buffer(n,v) give back 1 \}\ntask make_list(n) \{ held = [] repeat n times \{ held.push(255) \} give back 1 \}\ntask clear() \{ held = nobody give back 0 \}\n"
+    functions = functions + "task churn() \{ repeat 12 times \{ pilot junk = gfx::buffer(1048576,255) junk[1048575] = 77 \} give back buf[0]+buf[15]+buf[16] \}\n"
+    test_assert("load packed functions", fks_load("packed.fks", code+functions) and fks_run()==0)
+    test_assert("checked read/write/fill, type, len, alias identity", fks_call("basics",0)==0 and fks_result_int()==42)
+    test_assert("opaque JSON value", fks_global_json("buf")=="null")
+    fks_collect()
+    test_assert("retained packed bytes survive compaction", fks_call("check",0)==0 and fks_result_int()==171)
+    test_assert("allocation-triggered collections preserve live packed bytes", fks_call("churn",0)==0 and fks_result_int()==171)
+    fks_collect()
+    test_assert("dead packed storage recovered", fks_heap_cells() < 1000)
+    fks_push_int(256)
+    test_assert("invalid indexed write", fks_call("set_bad",1)==2 and fks_error().contains("palette indices"))
+    fks_push_int(-1)
+    test_assert("negative index refusal", fks_call("bad_index",1)==2 and fks_error().contains("out of range"))
+    fks_push_int(17)
+    test_assert("end index refusal", fks_call("bad_index",1)==2 and fks_error().contains("out of range"))
+    fks_push_int(-1)
+    test_assert("invalid fill refusal", fks_call("bad_fill",1)==2 and fks_error().contains("must be int"))
+    test_assert("alias refusal", fks_call("bad_alias",0)==2 and fks_error().contains("distinct"))
+    test_assert("invalid operations did not mutate", fks_call("check",0)==0 and fks_result_int()==171)
+    fks_push_int(1048577)
+    fks_push_int(0)
+    test_assert("oversized allocation refusal", fks_call("alloc",2)==2 and fks_error().contains("invalid length"))
+    fks_push_int(1)
+    fks_push_int(256)
+    test_assert("invalid allocation fill", fks_call("alloc",2)==2 and fks_error().contains("initial index"))
+
+    pilot mut cases = 0
+    pilot mut all_match = true
+    for each mode in 1..4 {
+        for each dw in 1..4 {
+            for each dh in 1..4 {
+                for each sw in 1..4 {
+                    for each sh in 1..4 {
+                        for each x in -3..4 {
+                            for each y in -3..4 {
+                                for each t in -1..1 {
+                                    if not reference_case(dw,dh,sw,sh,x,y,t,mode) { all_match = false }
+                                    cases += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    test_assert("all mixed and packed blit oracle cases", all_match and cases==23814)
+    say "packed/mixed differential cases: {cases}"
+
+    fks_collect()
+    pilot before = fks_heap_cells()
+    fks_set_budget(100,0,0)
+    fks_push_int(1024)
+    fks_push_int(7)
+    test_assert("packed allocation charges step budget", fks_call("alloc",2)==2 and fks_error().contains("Out of steps") and fks_heap_cells()==before)
+    fks_set_budget(2000000,before+100,0)
+    fks_push_int(1048576)
+    fks_push_int(7)
+    test_assert("packed allocation charges memory budget", fks_call("alloc",2)==2 and fks_error().contains("Out of memory"))
+    fks_set_budget(0,0,0)
+    fks_collect()
+    pilot baseline = fks_heap_cells()
+    fks_push_int(16384)
+    fks_push_int(255)
+    test_assert("allocate packed pixels", fks_call("alloc",2)==0)
+    fks_collect()
+    pilot packed_cells = fks_heap_cells()-baseline
+    test_assert("one byte per pixel", packed_cells==1024)
+    test_assert("clear packed pixels", fks_call("clear",0)==0)
+    fks_collect()
+    test_assert("reclaim packed allocation", fks_heap_cells()==baseline)
+    fks_push_int(16384)
+    test_assert("allocate list pixels", fks_call("make_list",1)==0)
+    fks_collect()
+    pilot list_cells = fks_heap_cells()-baseline
+    test_assert("list route still uses 16-byte VM cells", list_cells==16384)
+    say "packed cells: {packed_cells}; list cells: {list_cells}"
+
+    -- Same real presentation path, exact RGBA at three scales.
+    for each scale in 1..4 {
+        pilot a = ByteBuffer::new()
+        pilot b = ByteBuffer::new()
+        pilot packed_game = "pilot p = gfx::buffer(4,0)\np[1]=1\np[2]=1\ntask frame(w,h,dt) \{ gfx::present(p,[16711680,65280]) give back true \}"
+        pilot list_game = "pilot p = [0,1,1,0]\ntask frame(w,h,dt) \{ gfx::present(p,[16711680,65280]) give back true \}"
+        test_assert("packed game loads", game_load("packed.fks",packed_game,2,2,scale))
+        test_assert("packed game step", game_step(16,a)==0)
+        test_assert("list game loads", game_load("list.fks",list_game,2,2,scale))
+        test_assert("list game step", game_step(16,b)==0)
+        test_assert("same RGBA length", a.length()==b.length() and a.length()==16*scale*scale)
+        for each k in 0..a.length() { test_assert("exact presented RGBA byte", a.byte_at(k)==b.byte_at(k)) }
+        a.release()
+        b.release()
+    }
+    pilot out = ByteBuffer::new()
+    pilot bad_game = "pilot p = gfx::buffer(1,1)\ntask frame(w,h,dt) \{ gfx::present(p,[0]) give back true \}"
+    test_assert("bad palette host loads", game_load("bad.fks",bad_game,1,1,1))
+    test_assert("packed index outside actual palette refused", game_step(16,out)==2 and out.length()==0)
+    out.release()
+}
