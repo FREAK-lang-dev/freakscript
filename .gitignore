@@ -4,3 +4,6 @@ hangar.lock
 cli/src/main
 *.ib.o
 *.fk.ll
+
+examples/game-headless/src/main
+examples/game-window/src/main.exe

@@ -1,0 +1,86 @@
+-- Optional Windows host using the existing std::ui implementation.
+use freakscript::{game_load, game_step, game_set_key, game_clear_keys, game_error}
+use std::ui::{event_quit, event_key, event_focus, key_a, key_z, key_left, key_right, key_up, key_down, key_space, key_enter, key_escape}
+
+-- Default 160x90 retro canvas, magnified to a 640x360 client area.
+fixed pilot DEFAULT_WIDTH = 160
+fixed pilot DEFAULT_HEIGHT = 90
+fixed pilot DEFAULT_SCALE = 4
+fixed pilot NS_PER_MS = 1000000
+
+task key_name(k: int) -> word {
+    if k >= key_a and k <= key_z { give back "abcdefghijklmnopqrstuvwxyz".substring(k - key_a, 1) }
+    if k == key_left { give back "left" }
+    if k == key_right { give back "right" }
+    if k == key_up { give back "up" }
+    if k == key_down { give back "down" }
+    if k == key_space { give back "space" }
+    if k == key_enter { give back "enter" }
+    if k == key_escape { give back "escape" }
+    give back ""
+}
+
+task poll(handle: int) -> bool {
+    pilot count = ui::poll_events(handle)
+    if count < 0 { give back false }
+    for each k in 0..count {
+        pilot kind = ui::event_kind(k)
+        if kind == event_quit { give back false }
+        if kind == event_focus and ui::event_gained(k) == 0 { game_clear_keys() }
+        if kind == event_key {
+            pilot name = key_name(ui::event_key(k))
+            if name != "" { game_set_key(name, ui::event_pressed(k) == 1) }
+        }
+    }
+    give back true
+}
+
+task main() -> int {
+    pilot argc = process::args_count()
+    if argc != 2 and argc != 5 {
+        say_err("usage: fks-game-window script.fks [width height scale]")
+        give back 2
+    }
+    pilot path = process::arg(1)
+    pilot mut width = DEFAULT_WIDTH
+    pilot mut height = DEFAULT_HEIGHT
+    pilot mut scale = DEFAULT_SCALE
+    if argc == 5 {
+        width = process::arg(2).to_int()
+        height = process::arg(3).to_int()
+        scale = process::arg(4).to_int()
+    }
+    pilot read = fs::read_checked(path)
+    pilot mut source = ""
+    pilot mut why = ""
+    check result read {
+        ok(v) -> { source = v }
+        err(e) -> { why = e }
+    }
+    if why != "" { say_err(why)
+        give back 2 }
+    if not game_load(path, source, width, height, scale) {
+        say_err(game_error())
+        give back 1
+    }
+    pilot handle = ui::create_window("FreakScript Game", width * scale, height * scale, 0)
+    if handle == 0 { say_err("could not create window")
+        give back 1 }
+    pilot out = ByteBuffer::new()
+    pilot mut last = time::monotonic_ns()
+    pilot mut status = 0
+    repeat while poll(handle) {
+        pilot now = time::monotonic_ns()
+        status = game_step((now - last) / NS_PER_MS, out)
+        last = now
+        if status != 0 { break }
+        ui::begin_frame(handle)
+        ui::draw_pixels(handle, 0, 0, width * scale, height * scale, out)
+        ui::end_frame(handle)
+    }
+    out.release()
+    ui::destroy_window(handle)
+    if status == 2 { say_err(game_error())
+        give back 1 }
+    give back 0
+}

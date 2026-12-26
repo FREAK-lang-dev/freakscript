@@ -69,3 +69,18 @@ jobs:
 
       - name: Common core matches FREAK (bible section 12)
         run: sh tests/common_check.sh "$PWD/cli/src/main"
+
+      - name: Experimental game host smoke
+        run: |
+          set -eu
+          cd examples/game-headless
+          freak build --O2
+          out=$(./src/main ../christmas-lantern.fks 160 90 4 120)
+          printf '%s\n' "$out"
+          case "$out" in
+            "frames 120, final bytes 921600, frame work "*) ;;
+            *) exit 1 ;;
+          esac
+          cd ../game-window
+          freak check src/main.fk
+          freak transpile src/main.fk --llvm-text --target=windows-x64

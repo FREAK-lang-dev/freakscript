@@ -1,0 +1,9 @@
+[project]
+name = "fks-game-window"
+version = "0.1.0"
+kind = "app"
+entry = "src/main.fk"
+description = "Experimental Windows indexed-framebuffer host for FreakScript"
+
+[dependencies]
+freakscript = { path = "../.." }

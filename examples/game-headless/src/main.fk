@@ -1,0 +1,55 @@
+-- Runs exactly the same host contract without a window or device input.
+use freakscript::{game_load, game_step, game_set_key, game_error}
+
+fixed pilot FRAME_MS = 16
+fixed pilot MAX_FRAMES = 10000
+fixed pilot NS_PER_MS = 1000000
+
+task main() -> int {
+    if process::args_count() != 6 {
+        say_err("usage: fks-game-headless script.fks width height scale frames")
+        give back 2
+    }
+    pilot path = process::arg(1)
+    pilot width = process::arg(2).to_int()
+    pilot height = process::arg(3).to_int()
+    pilot scale = process::arg(4).to_int()
+    pilot frames = process::arg(5).to_int()
+    if frames < 1 or frames > MAX_FRAMES {
+        say_err("invalid frame count")
+        give back 2
+    }
+    pilot read = fs::read_checked(path)
+    pilot mut source = ""
+    pilot mut why = ""
+    check result read {
+        ok(v) -> { source = v }
+        err(e) -> { why = e }
+    }
+    if why != "" {
+        say_err(why)
+        give back 2
+    }
+    if not game_load(path, source, width, height, scale) {
+        say_err(game_error())
+        give back 1
+    }
+    pilot out = ByteBuffer::new()
+    pilot mut completed_frames = 0
+    pilot mut elapsed = 0
+    for each i in 0..frames {
+        pilot start = time::monotonic_ns()
+        pilot status = game_step(FRAME_MS, out)
+        elapsed += time::monotonic_ns() - start
+        if status == 1 { break }
+        if status == 2 {
+            say_err(game_error())
+            out.release()
+            give back 1
+        }
+        completed_frames += 1
+    }
+    say "frames {completed_frames}, final bytes {out.length()}, frame work {elapsed / NS_PER_MS} ms"
+    out.release()
+    give back 0
+}
