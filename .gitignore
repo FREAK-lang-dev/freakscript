@@ -9,3 +9,7 @@ examples/game-headless/src/main
 examples/game-window/src/main.exe
 
 examples/game-window/waveout.o
+
+examples/audio-probe/src/main
+examples/audio-probe/src/main.exe
+examples/audio-probe/waveout.o

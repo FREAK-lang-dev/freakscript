@@ -94,3 +94,16 @@ jobs:
             examples/game-window/native/waveout.c tests/wave_mock/test.c \
             -o "$RUNNER_TEMP/fks-wave-mock"
           "$RUNNER_TEMP/fks-wave-mock"
+
+      - name: Audio probe integration (deterministic mock, not device timing)
+        run: |
+          set -eu
+          cc -std=c11 -O2 -Wall -Wextra -Werror -Itests/wave_mock \
+            -I"$RUNNER_TEMP/freak/freak/runtime" \
+            -c examples/game-window/native/waveout.c -o "$RUNNER_TEMP/waveout-mock.o"
+          cc -std=c11 -O2 -Wall -Wextra -Werror -Itests/wave_mock \
+            -c tests/wave_mock/probe_device.c -o "$RUNNER_TEMP/probe-device.o"
+          cd examples/audio-probe
+          freak build --O2 "--link=$RUNNER_TEMP/waveout-mock.o" "--link=$RUNNER_TEMP/probe-device.o" -o "$RUNNER_TEMP/fks-probe-mock"
+          cd ../..
+          python3 tests/probe_smoke.py "$RUNNER_TEMP/fks-probe-mock"

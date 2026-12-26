@@ -1,0 +1,182 @@
+-- Standalone device experiment. It does not open a window or change system
+-- timer resolution, and does not rely on the UI's fixed frame pacing.
+use freakscript::{game_load, game_step, game_audio_add_file, game_audio_mix, game_audio_sample_rate, game_audio_frame_bytes, game_error}
+
+extern task fks_wave_open_event(rate: int, frame_bytes: int, frames: int, depth: int) -> int
+extern task fks_wave_free_slots() -> int
+extern task fks_wave_submit(pcm: ByteBuffer) -> int
+extern task fks_wave_close() -> int
+extern task fks_wave_wait_more(previous_free: int, timeout_ms: int) -> int
+extern task fks_wave_played_frames() -> int
+
+fixed pilot MS_PER_SECOND = 1000
+fixed pilot NS_PER_MS = 1000000
+fixed pilot MIN_BLOCK_MS = 2
+fixed pilot MAX_BLOCK_MS = 20
+fixed pilot MAX_SECONDS = 10
+fixed pilot MIN_SECONDS = 2
+fixed pilot MIN_DEPTH = 2
+fixed pilot MAX_DEPTH = 4
+fixed pilot WAIT_MS = 100
+-- Permit a bounded 3-second grace for slow or failed device startup.
+fixed pilot GRACE_MS = 3000
+
+task probe_script(marker_block: int) -> word {
+    give back "pilot mut n = 0\ntask frame(w,h,dt) \{\n if n == 0 \{ assert(audio::play(\"drone\",0.15,true) > 0) \}\n if n == " + marker_block.to_word() + " \{ assert(audio::play(\"hit\",0.2,false) > 0) \}\n n += 1\n gfx::present([0],[0])\n give back true\n\}\n"
+}
+
+task main() -> int {
+    if process::args_count() != 6 {
+        say_err("usage: fks-audio-probe block-ms queue-depth seconds drone.wav hit.wav")
+        give back 2
+    }
+    pilot block_ms = process::arg(1).to_int()
+    pilot depth = process::arg(2).to_int()
+    pilot seconds = process::arg(3).to_int()
+    if block_ms < MIN_BLOCK_MS or block_ms > MAX_BLOCK_MS or depth < MIN_DEPTH or depth > MAX_DEPTH or seconds < MIN_SECONDS or seconds > MAX_SECONDS {
+        say_err("invalid profile: blocks 2–20 ms, depth 2–4, duration 2–10 seconds")
+        give back 2
+    }
+    pilot rate = game_audio_sample_rate()
+    pilot frames = rate * block_ms / MS_PER_SECOND
+    pilot total = seconds * MS_PER_SECOND / block_ms
+    -- Marker occurs halfway through the run so it is distinct from startup.
+    pilot marker = total / 2
+    if not game_load("latency-probe.fks", probe_script(marker), 1, 1, 1) {
+        say_err(game_error())
+        give back 1
+    }
+    if not game_audio_add_file("drone", process::arg(4)) or not game_audio_add_file("hit", process::arg(5)) {
+        say_err("both WAVs must be valid admitted PCM16 assets")
+        give back 1
+    }
+    if fks_wave_open_event(rate, game_audio_frame_bytes(), frames, depth) != 1 {
+        say_err("could not open WinMM event-driven profile")
+        give back 1
+    }
+    pilot rgba = ByteBuffer::new()
+    pilot pcm = ByteBuffer::new()
+    pilot mut submit_index = 0
+    pilot mut wait_count = 0
+    pilot mut wait_timeouts = 0
+    pilot mut drained_while_producing = 0
+    pilot mut cursor_unavailable = 0
+    pilot mut wait_ns_total = 0
+    pilot mut failed = false
+    pilot mut reason = ""
+    pilot start = time::monotonic_ns()
+    pilot deadline = start + (seconds * MS_PER_SECOND + GRACE_MS) * NS_PER_MS
+    pilot marker_sample = marker * frames
+    pilot mut marker_request_ns = -1
+    pilot mut last_below_ns = -1
+    pilot mut first_at_or_after_ns = -1
+    -- Pre-reserve measurement vectors. No logging or file writes during playback.
+    pilot mut request_times: List<int> = []
+    pilot mut cursor: List<int> = []
+    pilot mut cursor_ns: List<int> = []
+    pilot mut pending: List<int> = []
+    pilot mut mix_ns: List<int> = []
+    pilot mut submit_ns: List<int> = []
+    pilot mut available: List<int> = []
+    request_times.reserve(total)
+    cursor.reserve(total)
+    cursor_ns.reserve(total)
+    pending.reserve(total)
+    mix_ns.reserve(total)
+    submit_ns.reserve(total)
+    available.reserve(total)
+    repeat while true {
+        pilot now = time::monotonic_ns()
+        if now > deadline {
+            failed = true
+            reason = "device did not complete before bounded deadline"
+            break
+        }
+        pilot slots = fks_wave_free_slots()
+        if slots < 0 {
+            failed = true
+            reason = "device queue failed"
+            break
+        }
+        pilot clock_begin = time::monotonic_ns()
+        pilot played = fks_wave_played_frames()
+        pilot clock_end = time::monotonic_ns()
+        if played < 0 { cursor_unavailable += 1 }
+        else {
+            if played < marker_sample { last_below_ns = clock_begin }
+            if played >= marker_sample and marker_request_ns >= 0 and first_at_or_after_ns < 0 { first_at_or_after_ns = clock_end }
+        }
+        if submit_index == total and slots == depth { break }
+        if submit_index < total and slots > 0 {
+            if submit_index > 0 and slots == depth { drained_while_producing += 1 }
+            pilot request = time::monotonic_ns()
+            if submit_index == marker { marker_request_ns = request }
+            pilot step_status = game_step(block_ms, rgba)
+            if step_status != 0 {
+                failed = true
+                reason = "script failed: " + game_error()
+                break
+            }
+            pilot mix_begin = time::monotonic_ns()
+            if not game_audio_mix(frames, pcm) {
+                failed = true
+                reason = "mixer failed"
+                break
+            }
+            pilot mix_end = time::monotonic_ns()
+            if fks_wave_submit(pcm) != 1 {
+                failed = true
+                reason = "device submission failed"
+                break
+            }
+            pilot sent = time::monotonic_ns()
+            pilot mut backlog = -1
+            if played >= 0 { backlog = submit_index * frames - played }
+            request_times.push(request - start)
+            cursor.push(played)
+            cursor_ns.push(clock_end - clock_begin)
+            pending.push(backlog)
+            mix_ns.push(mix_end - mix_begin)
+            submit_ns.push(sent - mix_end)
+            available.push(slots)
+            submit_index += 1
+        } else {
+            -- Wait for another completed slot, also during final drain.
+            -- Existing free slots must not turn a drain into a busy loop.
+            pilot wait_begin = time::monotonic_ns()
+            pilot wait_result = fks_wave_wait_more(slots, WAIT_MS)
+            wait_ns_total += time::monotonic_ns() - wait_begin
+            wait_count += 1
+            if wait_result == 0 { wait_timeouts += 1 }
+            if wait_result < 0 {
+                failed = true
+                reason = "device completion wait failed"
+                break
+            }
+        }
+    }
+    pilot close_result = fks_wave_close()
+    rgba.release()
+    pcm.release()
+    if close_result != 1 {
+        failed = true
+        reason = "device shutdown failed"
+    }
+    say "# rate={rate}, block_ms={block_ms}, frames={frames}, depth={depth}, seconds={seconds}, submitted={submit_index}, drain_candidates={drained_while_producing}, waits={wait_count}, timeouts={wait_timeouts}, wait_ns_total={wait_ns_total}, cursor_unavailable={cursor_unavailable}"
+    if marker_request_ns >= 0 and first_at_or_after_ns >= marker_request_ns {
+        pilot mut lower = 0
+        if last_below_ns > marker_request_ns { lower = last_below_ns - marker_request_ns }
+        pilot upper = first_at_or_after_ns - marker_request_ns
+        if lower <= upper { say "# marker_driver_cursor_ns_lower={lower}, upper={upper}" }
+        else { say "# marker_driver_cursor=unavailable" }
+    } else { say "# marker_driver_cursor=unavailable" }
+    say "block,request_ns,played_frames,cursor_query_ns,pending_frames,mix_ns,submit_ns,free_slots"
+    for each i in 0..request_times.length() {
+        say "{i},{request_times[i]},{cursor[i]},{cursor_ns[i]},{pending[i]},{mix_ns[i]},{submit_ns[i]},{available[i]}"
+    }
+    if failed {
+        say_err(reason)
+        give back 1
+    }
+    give back 0
+}

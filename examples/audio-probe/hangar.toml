@@ -1,0 +1,9 @@
+[project]
+name = "fks-audio-probe"
+version = "0.1.0"
+kind = "app"
+entry = "src/main.fk"
+description = "Opt-in event-driven audio queue hardware measurement"
+
+[dependencies]
+freakscript = { path = "../.." }
