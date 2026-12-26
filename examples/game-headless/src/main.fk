@@ -1,13 +1,13 @@
 -- Runs exactly the same host contract without a window or device input.
-use freakscript::{game_load, game_step, game_set_key, game_error}
+use freakscript::{game_load, game_step, game_set_key, game_error, game_audio_add_file, game_audio_mix, game_audio_sample_rate}
 
 fixed pilot FRAME_MS = 16
 fixed pilot MAX_FRAMES = 10000
 fixed pilot NS_PER_MS = 1000000
 
 task main() -> int {
-    if process::args_count() != 6 {
-        say_err("usage: fks-game-headless script.fks width height scale frames")
+    if process::args_count() < 6 {
+        say_err("usage: fks-game-headless script.fks width height scale frames [wav ...]")
         give back 2
     }
     pilot path = process::arg(1)
@@ -34,7 +34,17 @@ task main() -> int {
         say_err(game_error())
         give back 1
     }
+    pilot audio_enabled = process::args_count() > 6
+    for each i in 6..process::args_count() {
+        pilot asset = process::arg(i)
+        if not game_audio_add_file(asset, asset) {
+            say_err("could not admit WAV: " + asset)
+            give back 1
+        }
+    }
     pilot out = ByteBuffer::new()
+    pilot pcm = ByteBuffer::new()
+    pilot mut audio_bytes = 0
     pilot mut completed_frames = 0
     pilot mut elapsed = 0
     for each i in 0..frames {
@@ -45,11 +55,23 @@ task main() -> int {
         if status == 2 {
             say_err(game_error())
             out.release()
+            pcm.release()
             give back 1
+        }
+        if audio_enabled {
+            if not game_audio_mix(game_audio_sample_rate() * FRAME_MS / 1000, pcm) {
+                say_err("mix failed")
+                out.release()
+                pcm.release()
+                give back 1
+            }
+            audio_bytes += pcm.length()
         }
         completed_frames += 1
     }
     say "frames {completed_frames}, final bytes {out.length()}, frame work {elapsed / NS_PER_MS} ms"
+    if audio_enabled { say "audio bytes {audio_bytes}" }
+    pcm.release()
     out.release()
     give back 0
 }
