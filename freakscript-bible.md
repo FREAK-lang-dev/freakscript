@@ -567,7 +567,9 @@ outputs must match (`tests/common_check.sh path/to/fks`).
 - `math::` `pi`, `e`, `sqrt`, `pow`, `abs`, `min`, `max`, `floor`, `ceil`,
   `round`, `sin`, `cos`, `tan`, `atan2`, `log`, `exp`, `random() -> num`
   (0 to 1), `random_int(lo, hi)` (inclusive), `seed(n)`.
-- `time::` `now_ms() -> int`, `sleep_ms(n)`.
+- `time::` `now_ms() -> int`, `sleep_ms(n)`, `monotonic_ns() -> int`,
+  `monotonic_ms() -> int` (elapsed-time clocks, distinct from wall-clock
+  `now_ms()`; time capability required).
 - `json::` `parse(w) -> result<value, word>`, `stringify(v) -> word`
   (`pretty(v)` with indentation). Objects become maps.
 - `fs::` (host capability `fs`) `read(path) -> result<word, word>`,

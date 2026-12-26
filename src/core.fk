@@ -7289,6 +7289,8 @@ task std_install() -> void {
     -- time
     def_ns(NS_TIME, "now_ms", 900, 0)
     def_ns(NS_TIME, "sleep_ms", 901, 1)
+    def_ns(NS_TIME, "monotonic_ns", 902, 0)
+    def_ns(NS_TIME, "monotonic_ms", 903, 0)
     -- json
     def_ns(NS_JSON, "parse", 1000, 1)
     def_ns(NS_JSON, "stringify", 1001, 1)
@@ -8498,6 +8500,14 @@ task nat_time(code: int) -> void {
     if code == 901 {
         if not need_t("time::sleep_ms", 0, T_INT, "an int") { give back }
         if at_i(0) > 0 { time::sleep(at_i(0)) }
+        give back
+    }
+    if code == 902 {
+        ret_int(time::monotonic_ns())
+        give back
+    }
+    if code == 903 {
+        ret_int(time::monotonic_ns() / 1000000)
         give back
     }
     curse("internal: bad native {code}")

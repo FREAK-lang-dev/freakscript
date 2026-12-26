@@ -1,0 +1,13 @@
+pilot before = time::monotonic_ns()
+pilot before_ms = time::monotonic_ms()
+time::sleep_ms(2)
+pilot after = time::monotonic_ns()
+pilot after_ms = time::monotonic_ms()
+say after >= before
+say after_ms >= before_ms
+say before_ms >= before / 1000000
+say after_ms >= after / 1000000
+--> true
+--> true
+--> true
+--> true
