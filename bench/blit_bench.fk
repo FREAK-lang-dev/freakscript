@@ -1,0 +1,56 @@
+-- Optional report-only benchmark, not a timed acceptance gate.
+use self::core::{fks_reset, fks_enable_gfx, fks_load, fks_run, fks_call, fks_push_int, fks_error, fks_result_int, fks_global_json}
+use std::test::{test_assert}
+
+task push_sizes(dw: int, dh: int, sw: int, sh: int) -> void {
+    fks_push_int(dw)
+    fks_push_int(dh)
+    fks_push_int(sw)
+    fks_push_int(sh)
+}
+task read(path: word) -> word {
+    pilot r = fs::read_checked(path)
+    pilot mut result_text = ""
+    check result r {
+        ok(v) -> { result_text = v }
+        err(e) -> { say "read failed: {e}" }
+    }
+    give back result_text
+}
+
+task main() {
+    fks_reset()
+    fks_enable_gfx()
+    test_assert("benchmark loads", fks_load("blit.fks", read("bench/blit.fks")) and fks_run() == 0)
+    pilot dw = 160
+    pilot dh = 90
+    pilot n = 100
+    pilot names = ["blit_native","blit_naive","blit_checked"]
+    for each size in [8,16,32] {
+        repeat 5 times with rep {
+            pilot mut control_count = 0
+            pilot mut control_frame = ""
+            for each i in 0..names.length() {
+                pilot name = names[(i + rep) % names.length()]
+                push_sizes(dw,dh,size,size)
+                test_assert("reset", fks_call("init",4) == 0)
+                push_sizes(dw,dh,size,size)
+                fks_push_int(n)
+                pilot started = time::monotonic_ns()
+                pilot st = fks_call(name,5)
+                pilot elapsed = time::monotonic_ns()-started
+                if st != 0 { say fks_error() }
+                test_assert("draw result", st == 0)
+                pilot count = fks_result_int()
+                pilot frame = fks_global_json("dst")
+                if i == 0 {
+                    control_count = count
+                    control_frame = frame
+                } else {
+                    test_assert("same count and exact output", count == control_count and frame == control_frame)
+                }
+                say "{size},{rep},{name},{elapsed},{count}"
+            }
+        }
+    }
+}
