@@ -9,6 +9,7 @@ license_file = "LICENSE"
 [modules]
 lex = "src/lex.fk"
 core = "src/core.fk"
+game = "src/game.fk"
 
 [exports]
 lex_source = "lex::lex_source"
@@ -70,8 +71,14 @@ fks_clear_warnings = "core::fks_clear_warnings"
 fks_collect = "core::fks_collect"
 fks_heap_cells = "core::fks_heap_cells"
 fks_live_objects = "core::fks_live_objects"
+game_load = "game::game_load"
+game_step = "game::game_step"
+game_set_key = "game::game_set_key"
+game_clear_keys = "game::game_clear_keys"
+game_error = "game::game_error"
 
 [tests]
 scripts = "tests/scripts_test.fk"
 api = "tests/api_test.fk"
 game_pixels = "tests/game_pixels_test.fk"
+game_host = "tests/game_host_test.fk"

@@ -1,0 +1,36 @@
+use self::game::{game_load, game_step, game_set_key, game_clear_keys, game_error}
+use std::test::{test_assert}
+
+task main() {
+    pilot out = ByteBuffer::new()
+    pilot source = "pilot mut n = 0\ntask frame(w, h, dt) \{\n n += 1\n if n == 4 \{ give back false \}\n pilot c = 0\n if input::down(\"left\") \{ c = 1 \}\n gfx::present([c, 0], [0, 16711680])\n give back true\n\}\n"
+    test_assert("load", game_load("test.fks", source, 2, 1, 1))
+    test_assert("press", game_set_key("left", true))
+    test_assert("pressed frame", game_step(16, out) == 0 and out.byte_at(0) == 255 and out.length() == 8)
+    test_assert("held frame", game_step(16, out) == 0 and out.byte_at(0) == 255)
+    game_clear_keys()
+    test_assert("focus loss clears keys", game_step(16, out) == 0 and out.byte_at(0) == 0)
+    test_assert("stop", game_step(16, out) == 1 and out.length() == 0)
+    test_assert("stopped refuses next frame", game_step(16, out) == 2)
+    test_assert("new load", game_load("test.fks", source, 2, 1, 1))
+    test_assert("press again", game_set_key("left", true))
+    test_assert("release", game_set_key("left", false))
+    test_assert("released frame", game_step(16, out) == 0 and out.byte_at(0) == 0)
+    test_assert("unknown native key is refused", not game_set_key("unknown", true))
+    test_assert("invalid dimensions", not game_load("bad.fks", source, 0, 1, 1))
+    test_assert("top-level call refused", not game_load("bad.fks", "gfx::present([0], [0])", 1, 1, 1))
+    test_assert("no frame", game_load("bad.fks", "task frame(w,h,dt) => true", 1, 1, 1))
+    test_assert("no present", game_step(16, out) == 2 and out.length() == 0)
+    test_assert("invalid palette script", game_load("bad.fks", "task frame(w,h,dt) \{ gfx::present([1], [0]) give back true \}", 1, 1, 1))
+    test_assert("invalid frame refused", game_step(16, out) == 2 and out.length() == 0)
+    test_assert("second present script", game_load("bad.fks", "task frame(w,h,dt) \{ gfx::present([0], [0]) gfx::present([0], [0]) give back true \}", 1, 1, 1))
+    test_assert("second present refused", game_step(16, out) == 2 and out.length() == 0)
+    test_assert("non-bool script", game_load("bad.fks", "task frame(w,h,dt) \{ gfx::present([0], [0]) give back 1 \}", 1, 1, 1))
+    test_assert("non-bool refused", game_step(16, out) == 2 and out.length() == 0)
+    test_assert("delta script", game_load("delta.fks", "task frame(w,h,dt) \{ gfx::present([0], [dt]) give back true \}", 1, 1, 1))
+    test_assert("negative delta clamped", game_step(-9, out) == 0 and out.byte_at(2) == 0)
+    test_assert("large delta clamped", game_step(100000, out) == 0 and out.byte_at(2) == 250)
+    test_assert("filesystem sealed", game_load("bad.fks", "task frame(w,h,dt) \{ say fs::read(\"missing\") give back false \}", 1, 1, 1))
+    test_assert("fs refused", game_step(16, out) == 2 and game_error().contains("did not grant fs"))
+    out.release()
+}

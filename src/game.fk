@@ -1,0 +1,132 @@
+-- Optional single-VM game host. No platform graphics or audio dependency.
+-- Only this module owns the script VM while a game is loaded.
+use self::core::{fks_reset, fks_load, fks_run, fks_call, fks_resume, fks_push_int, fks_host_task, fks_host_modules, fks_grant, fks_set_budget, fks_error, fks_host_name, fks_arg_count, fks_arg_type, fks_arg_word, fks_arg_indexed_rgba, fks_frame_dimensions_ok, fks_return_nobody, fks_return_bool, fks_result_type, fks_result_bool}
+
+-- Per-frame work limits, not security isolation. A host call is also bounded
+-- separately so a script cannot consume unbounded work outside VM instructions.
+fixed pilot GAME_STEP_BUDGET = 2000000
+fixed pilot GAME_CELL_BUDGET = 500000
+fixed pilot GAME_DEPTH_BUDGET = 128
+fixed pilot GAME_HOST_CALL_BUDGET = 4096
+-- A pause/debugger stall is not a request for a huge physics step.
+fixed pilot GAME_MAX_DELTA_MS = 250
+
+pilot mut game_active = false
+pilot mut game_why = ""
+pilot mut game_w = 0
+pilot mut game_h = 0
+pilot mut game_scale = 1
+-- Stable logical key names. A platform adapter translates native key events.
+pilot game_keys = ["left", "right", "up", "down", "space", "escape", "enter", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"]
+pilot mut game_held: List<bool> = []
+
+task game_key_index(name: word) -> int {
+    for each k in 0..game_keys.length() {
+        if game_keys[k] == name { give back k }
+    }
+    give back 0 - 1
+}
+
+task game_clear_keys() -> void {
+    game_held.clear()
+    repeat game_keys.length() times { game_held.push(false) }
+}
+
+task game_set_key(name: word, down: bool) -> bool {
+    if not game_active { give back false }
+    pilot k = game_key_index(name)
+    if k < 0 { give back false }
+    game_held[k] = down
+    give back true
+}
+
+task game_error() -> word { give back game_why }
+
+task game_fail(why: word, out: ByteBuffer) -> int {
+    game_active = false
+    game_why = why
+    out.clear_status()
+    out.clear()
+    give back 2
+}
+
+task game_load(name: word, source: word, width: int, height: int, scale: int) -> bool {
+    game_active = false
+    game_why = ""
+    if not fks_frame_dimensions_ok(width, height, scale) {
+        game_why = "invalid game framebuffer dimensions or scale"
+        give back false
+    }
+    game_w = width
+    game_h = height
+    game_scale = scale
+    game_clear_keys()
+    fks_reset()
+    -- This example host grants time only, and refuses module-loading requests.
+    -- The VM is not a security sandbox for hostile scripts.
+    fks_host_modules(true)
+    fks_grant("time")
+    fks_set_budget(GAME_STEP_BUDGET, GAME_CELL_BUDGET, GAME_DEPTH_BUDGET)
+    fks_host_task("gfx", "present", 2)
+    fks_host_task("input", "down", 1)
+    if not fks_load(name, source) {
+        game_why = fks_error()
+        give back false
+    }
+    pilot st = fks_run()
+    if st != 0 {
+        if st == 1 { game_why = "host calls are only allowed inside frame()" }
+        else { game_why = fks_error() }
+        give back false
+    }
+    game_active = true
+    give back true
+}
+
+-- Advances one frame. 0 = complete RGBA frame, 1 = clean stop, 2 = error.
+-- No partial output survives a failed or stopped frame.
+task game_step(delta_ms: int, out: ByteBuffer) -> int {
+    out.clear_status()
+    out.clear()
+    if not game_active { give back game_fail("no active game", out) }
+    pilot mut delta = delta_ms
+    if delta < 0 { delta = 0 }
+    if delta > GAME_MAX_DELTA_MS { delta = GAME_MAX_DELTA_MS }
+    fks_push_int(game_w)
+    fks_push_int(game_h)
+    fks_push_int(delta)
+    pilot mut st = fks_call("frame", 3)
+    pilot mut presented = false
+    pilot mut calls = 0
+    repeat while st == 1 {
+        calls += 1
+        if calls > GAME_HOST_CALL_BUDGET { give back game_fail("too many host calls in a frame", out) }
+        pilot host = fks_host_name()
+        if host == "gfx::present" {
+            if presented { give back game_fail("present called twice in one frame", out) }
+            if not fks_arg_indexed_rgba(0, 1, game_w, game_h, game_scale, out) {
+                give back game_fail("invalid indexed frame or RGB palette", out)
+            }
+            presented = true
+            fks_return_nobody()
+        } else if host == "input::down" {
+            if fks_arg_count() != 1 or fks_arg_type(0) != "word" { give back game_fail("input::down requires a key name", out) }
+            pilot k = game_key_index(fks_arg_word(0))
+            if k < 0 { give back game_fail("unknown key name", out) }
+            fks_return_bool(game_held[k])
+        } else {
+            give back game_fail("game host refused " + host, out)
+        }
+        st = fks_resume()
+    }
+    if st != 0 { give back game_fail(fks_error(), out) }
+    if fks_result_type() != "bool" { give back game_fail("frame must return a bool", out) }
+    if not fks_result_bool() {
+        game_active = false
+        out.clear_status()
+        out.clear()
+        give back 1
+    }
+    if not presented { give back game_fail("frame returned true without presenting", out) }
+    give back 0
+}
