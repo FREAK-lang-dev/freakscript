@@ -33,7 +33,7 @@ cd cli
 freak build --O3 --flto -o /path/to/fks
 ```
 
-Then from the candidate checkout:
+Then run the comparison from the evidence commit (or the current PR checkout), which contains the harness. Use the binaries built from the pinned source trees:
 
 ```sh
 taskset -c 0 python3 tools/bench_compare.py --baseline /path/to/stock/fks --candidate /path/to/candidate/fks --blocks 31 --output matched.json --baseline-revision STOCK_COMMIT --candidate-revision CANDIDATE_COMMIT --toolchain "FREAK 0.16.1 O3 full LTO; Clang+LLD 19.1.7"
