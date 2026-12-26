@@ -1,0 +1,36 @@
+-- Encode a complete input snapshot as the first logical row of RGBA output.
+-- Repeated queries within one callback must never consume any edges.
+task frame(w,h,dt) {
+    pilot mut keyflags = 0
+    pilot mut mouseflags = 0
+    pilot keypress = input::pressed("left")
+    pilot keyrelease = input::released("left")
+    pilot mousepress = input::mouse_pressed("left")
+    pilot mouserelease = input::mouse_released("left")
+    if input::down("left") { keyflags += 1 }
+    if keypress { keyflags += 2 }
+    if keyrelease { keyflags += 4 }
+    if input::down("tab") { keyflags += 8 }
+    if input::pressed("tab") { keyflags += 16 }
+    if input::released("tab") { keyflags += 32 }
+    if input::mouse_down("left") { mouseflags += 1 }
+    if mousepress { mouseflags += 2 }
+    if mouserelease { mouseflags += 4 }
+    if input::mouse_down("right") { mouseflags += 8 }
+    if input::mouse_pressed("right") { mouseflags += 16 }
+    if input::mouse_released("right") { mouseflags += 32 }
+    if input::mouse_down("middle") { mouseflags += 64 }
+    if input::mouse_pressed("middle") { mouseflags += 128 }
+    if input::mouse_released("middle") { mouseflags += 256 }
+    if input::mouse_inside() { mouseflags += 512 }
+    assert(input::pressed("left") == keypress)
+    assert(input::released("left") == keyrelease)
+    assert(input::mouse_pressed("left") == mousepress)
+    assert(input::mouse_released("left") == mouserelease)
+    pilot x = input::mouse_x()
+    pilot y = input::mouse_y()
+    pilot wheel = input::mouse_scroll()
+    assert(input::mouse_scroll() == wheel)
+    gfx::present([0,1,2,3,0,1,2,3], [keyflags,mouseflags,(x+1)*256+y+1,wheel+1024])
+    give back true
+}

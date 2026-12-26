@@ -1,6 +1,6 @@
 -- Optional Windows host using the existing std::ui implementation.
-use freakscript::{game_load, game_step, game_set_key, game_clear_keys, game_error, game_audio_add_file, game_audio_active, game_audio_mix, game_audio_sample_rate, game_audio_frame_bytes}
-use std::ui::{event_quit, event_key, event_focus, key_a, key_z, key_left, key_right, key_up, key_down, key_space, key_enter, key_escape}
+use freakscript::{game_load, game_step, game_set_key, game_repeat_key, game_focus_lost, game_set_mouse_position, game_set_mouse_button, game_add_mouse_scroll, game_error, game_audio_add_file, game_audio_active, game_audio_mix, game_audio_sample_rate, game_audio_frame_bytes}
+use std::ui::{event_quit, event_key, event_focus, event_mouse, event_scroll, mouse_left, mouse_right, mouse_middle, key_a, key_z, key_left, key_right, key_up, key_down, key_space, key_enter, key_escape, key_tab, key_backspace, key_delete}
 
 -- The optional WinMM transport is only linked by this Windows example.
 extern task fks_wave_open(rate: int, frame_bytes: int, frames: int) -> int
@@ -39,8 +39,36 @@ task key_name(k: int) -> word {
     if k == key_space { give back "space" }
     if k == key_enter { give back "enter" }
     if k == key_escape { give back "escape" }
+    if k == key_tab { give back "tab" }
+    if k == key_backspace { give back "backspace" }
+    if k == key_delete { give back "delete" }
     give back ""
 }
+
+task mouse_name(button: int) -> word {
+    if button == mouse_left { give back "left" }
+    if button == mouse_right { give back "right" }
+    if button == mouse_middle { give back "middle" }
+    give back ""
+}
+
+-- FREAK 0.16.1 Win32 UI stores WM_MOUSE* client lParam components with
+-- LOWORD/HIWORD (zero-extended), unlike scroll coordinates. Recover signed
+-- 16-bit coordinates so values just outside the client do not wrap inside.
+fixed pilot WIN_MOUSE_SIGN = 32768
+fixed pilot WIN_MOUSE_MODULUS = 65536
+task signed_mouse_coordinate(value: int) -> int {
+    if value >= WIN_MOUSE_SIGN and value < WIN_MOUSE_MODULUS {
+        give back value - WIN_MOUSE_MODULUS
+    }
+    give back value
+}
+
+-- FREAK 0.16.1's FREAK_UI_MAX_EVENTS (ui/freak_ui_platform.h) is 64.
+-- A full queue may have dropped transitions, so fail safe by releasing
+-- held input after processing observed transitions rather than sticking.
+fixed pilot UI_EVENT_CAPACITY = 64
+pilot mut window_focused = true
 
 task poll(handle: int) -> bool {
     pilot count = ui::poll_events(handle)
@@ -48,12 +76,30 @@ task poll(handle: int) -> bool {
     for each k in 0..count {
         pilot kind = ui::event_kind(k)
         if kind == event_quit { give back false }
-        if kind == event_focus and ui::event_gained(k) == 0 { game_clear_keys() }
-        if kind == event_key {
-            pilot name = key_name(ui::event_key(k))
-            if name != "" { game_set_key(name, ui::event_pressed(k) == 1) }
+        if kind == event_focus {
+            window_focused = ui::event_gained(k) == 1
+            if not window_focused { game_focus_lost() }
+        }
+        if window_focused {
+            if kind == event_key {
+                pilot name = key_name(ui::event_key(k))
+                -- Repeat is not a new press, including after a reset
+                -- caused by a lost-focus or saturated event queue.
+                if name != "" {
+                    if ui::event_pressed(k) == 1 and ui::event_repeat(k) == 1 { game_repeat_key(name) }
+                    else { game_set_key(name, ui::event_pressed(k) == 1) }
+                }
+            } else if kind == event_mouse {
+                game_set_mouse_position(signed_mouse_coordinate(ui::event_mouse_x(k)), signed_mouse_coordinate(ui::event_mouse_y(k)))
+                pilot btn = mouse_name(ui::event_button(k))
+                if btn != "" { game_set_mouse_button(btn, ui::event_pressed(k) == 1) }
+            } else if kind == event_scroll {
+                game_set_mouse_position(ui::event_mouse_x(k), ui::event_mouse_y(k))
+                game_add_mouse_scroll(ui::event_scroll_dy(k))
+            }
         }
     }
+    if count >= UI_EVENT_CAPACITY { game_focus_lost() }
     give back true
 }
 

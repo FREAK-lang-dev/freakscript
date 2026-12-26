@@ -40,12 +40,20 @@ runs once; the host calls frame repeatedly with persistent VM state. Return
 `true` after exactly one `gfx::present(pixels, palette)` call, or `false` to stop.
 A completed frame is published only after the callback returns successfully.
 
-- `pixels`: row-major list of exactly width × height integer palette indices.
+- `pixels`: row-major List or PixelBuffer of exactly width × height integer palette indices.
 - `palette`: list of 1–256 integer colors encoded as 0xRRGGBB (0–16777215).
   Colors can change each frame. Expansion to opaque RGBA8 and integer
   nearest-neighbor scaling happen in native FREAK, not a script loop.
+- `gfx::buffer(length, initial_index)` returns a fixed-length mutable
+  `PixelBuffer` (0–1,048,576 bytes). Checked `buf[i]`, `buf[i] = index`,
+  `buf.length()`, `len(buf)` and `buf.fill(index)` access byte palette indices
+  0–255. A buffer uses one byte per pixel in the VM's compactable arena
+  (rounded to 16-byte cells), instead of the List's 16-byte tagged cells.
+  Assignments preserve alias identity. The object is opaque to JSON and
+  cannot expose or borrow raw pointers. Buffers participate in existing GC
+  and memory/step budgets.
 - `gfx::blit(dst, dw, dh, src, sw, sh, x, y, transparent)`: copy an indexed
-  sprite into an existing framebuffer in place; returns the number of pixels
+  sprite into an existing framebuffer in place (List, PixelBuffer or mixed); returns the number of pixels
   written. Use -1 for opaque or an index 0–255 to skip. Signed coordinates
   clip safely, fully clipped operations write zero pixels, and source and
   destination must be distinct lists. Exact dimensions and complete source
@@ -53,9 +61,26 @@ A completed frame is published only after the callback returns successfully.
   destination cells remain untouched; final presentation still checks the
   full framebuffer. Work is charged against the VM step budget (validation
   and candidate copies), and each list is capped at 1,048,576 cells.
-- `input::down("left")`: held key, not an event pulse. Other admitted names:
-  right, up, down, space, enter, escape and lowercase a–z. Unknown names
-  are refused. Native key-up and focus loss release held state.
+- `input::down("left")`: held key, not an event pulse. Use
+  `input::pressed("left")` and `input::released("left")` for transitions
+  observed since the previous callback. Admitted names: left, right, up,
+  down, space, enter, escape, tab, backspace, delete and lowercase a–z.
+  Unknown names are refused. Repeating down while held does not retrigger
+  the press edge; native auto-repeat can restore held state without a new
+  press. Both edges can be true in one callback (e.g. a quick tap).
+- `input::mouse_x()` and `input::mouse_y()` return logical pixel coordinates,
+  scaled from the latest observed physical client pixel; each is -1 before
+  a known in-bounds position, after a reported outside position or on focus
+  loss. `input::mouse_inside()` tells whether that last observed position is
+  valid. Mouse buttons use `input::mouse_down("left")`,
+  `input::mouse_pressed("left")`, and `input::mouse_released("left")`,
+  with left, right, and middle admitted. A new press outside is refused,
+  but an outside release clears held state. `input::mouse_scroll()` is the
+  signed wheel-step delta accumulated this callback (positive up, negative down),
+  saturating at ±1024 steps per frame. Focus loss releases all held input;
+  observed transitions remain latched. Queries are non-consuming; edges and
+  wheel deltas clear after a callback, held state persists, and a new game
+  starts cleared.
 - `time::monotonic_ns()` and `time::monotonic_ms()`: elapsed-time clocks;
   do not compare with `time::now_ms()` (wall clock). The existing
   `time::sleep_ms(n)` remains available to hosts that grant time, but the
@@ -132,9 +157,17 @@ counts.
 
 ## Embedding your own host
 
-Import `game_load`, `game_step`, `game_set_key`, `game_clear_keys`,
-`game_error` from the FreakScript package. Load with source/name/dimensions/
-scale; poll input, update held keys and call `game_step(delta_ms, out)` with
+Import `game_load`, `game_step`, and `game_error` from the FreakScript package.
+Load with source/name/dimensions/scale, then deliver input observations before
+calling `game_step(delta_ms, out)`. Use `game_set_key(name, down)` on key
+transitions, `game_repeat_key(name)` on native auto-repeat,
+`game_set_mouse_position(client_x, client_y)` for physical client-relative
+pixels before button/scroll events, `game_set_mouse_button(name, down)`,
+`game_add_mouse_scroll(delta)` for wheel steps, and `game_focus_lost()` for
+a focus/input reset. The legacy `game_clear_keys()` releases only held keys.
+Position returns false for inactive/outside (outside invalidates both axes);
+button updates return false if inactive, unknown, or a new outside press;
+scroll updates return false if inactive or outside. Each frame uses
 a caller-owned reusable ByteBuffer. Status 0 means a complete RGBA frame,
 1 means clean stop, 2 means error (see game_error); stopped/failed frames
 have no bytes. The engine is single-VM and not reentrant. Host applications may admit a WAV buffer with
@@ -145,7 +178,7 @@ first frame. `game_audio_mix(frames, out)` provides bounded PCM blocks;
 let native transports consume that format without duplicating the mixer.
 
 For other embedding APIs, `fks_arg_indexed_rgba(indexed_arg, palette_arg,
-width, height, scale, out)` copies from two list arguments of a paused host
+width, height, scale, out)` copies from indexed List/PixelBuffer and palette List arguments of a paused host
 call. It checks bounds, exact sizes, all types and all indices first.
 Malformed calls clear the destination and return false. A caller supplies
 a live ByteBuffer and retains ownership; only read it after success.
@@ -157,6 +190,18 @@ steps after stalls. These are engineering limits, not a secure sandbox:
 native calls, notably sleep, are not preempted by instruction budgets.
 Only time is granted; arbitrary script filesystem/process/module operations
 are excluded. WAV file reads are explicit launcher-side admissions. Use trusted local scripts.
+
+## Input device limitations
+
+The Windows example consumes the FREAK 0.16.1 `std::ui` event queue. If
+that queue returns its 64-event capacity, the adapter conservatively
+releases held keys/buttons and invalidates the cursor position after
+processing the observed events. This cannot recover dropped transitions.
+The exposed cursor-validity value is the latest observed coordinate, not
+a fresh OS cursor query: this frozen backend does not report mouse leave
+or capture releases outside the client reliably. Focus loss clears all held
+state. Real Win32 input behavior, including leave and capture, remains to be
+device-tested. Headless adapters can inject the same host calls.
 
 ## Qualification and limitations
 
