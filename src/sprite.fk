@@ -1,0 +1,178 @@
+-- Optional preloaded indexed sprite sheets and checked crop extraction.
+-- FKS1 format: ASCII magic; four u32 LE fields (width, height, palette
+-- count, transparent index or 0xffffffff); RGB triples; row-major bytes.
+-- The loader accepts only explicitly selected local assets. This format
+-- carries no authentication; it validates shape and all palette indices.
+fixed pilot SPRITE_HEADER_BYTES = 20
+fixed pilot SPRITE_MAX_PIXELS = 1048576
+fixed pilot SPRITE_MAX_DIM = 4096
+fixed pilot SPRITE_MAX_FILE = SPRITE_HEADER_BYTES + 768 + SPRITE_MAX_PIXELS
+fixed pilot SPRITE_MAX_FILES = 16
+fixed pilot SPRITE_MAX_RETAINED = 8388608
+fixed pilot SPRITE_MAX_CROP = 65536
+-- Bound all crop allocations in one frame independently of VM host-call count.
+fixed pilot SPRITE_FRAME_CROP_BUDGET = 262144
+fixed pilot SPRITE_TRANSPARENT_NONE = 4294967295
+
+pilot mut sheet_bytes = ByteBuffer::new()
+pilot mut sheet_names: List<word> = []
+pilot mut sheet_offsets: List<int> = []
+pilot mut sheet_widths: List<int> = []
+pilot mut sheet_heights: List<int> = []
+pilot mut sheet_colors: List<int> = []
+pilot mut sheet_transparency: List<int> = []
+
+task sprite_file_limit() -> int { give back SPRITE_MAX_FILE }
+task sprite_crop_budget() -> int { give back SPRITE_FRAME_CROP_BUDGET }
+task sprite_u32(b: ByteBuffer, p: int) -> int {
+    give back b.byte_at(p) | (b.byte_at(p + 1) << 8) | (b.byte_at(p + 2) << 16) | (b.byte_at(p + 3) << 24)
+}
+task sprite_write_u32(b: ByteBuffer, v: int) -> void {
+    b.write_byte(v & 255)
+    b.write_byte((v >> 8) & 255)
+    b.write_byte((v >> 16) & 255)
+    b.write_byte((v >> 24) & 255)
+}
+
+task sprite_reset() -> void {
+    sheet_bytes.clear_status()
+    sheet_bytes.clear()
+    sheet_names.clear()
+    sheet_offsets.clear()
+    sheet_widths.clear()
+    sheet_heights.clear()
+    sheet_colors.clear()
+    sheet_transparency.clear()
+}
+
+task sprite_find(name: word) -> int {
+    for each i in 0..sheet_names.length() {
+        if sheet_names[i] == name { give back i }
+    }
+    give back 0 - 1
+}
+
+task sprite_dimensions_ok(w: int, h: int) -> bool {
+    if w <= 0 or h <= 0 or w > SPRITE_MAX_DIM or h > SPRITE_MAX_DIM { give back false }
+    give back w <= SPRITE_MAX_PIXELS / h
+}
+
+-- Caller retains ownership of source. Publish metadata only after complete
+-- shape/index validation and an exact successful copy.
+task sprite_add(name: word, source: ByteBuffer) -> bool {
+    if name == "" or name.byte_length() > 1024 or sprite_find(name) >= 0 or sheet_names.length() >= SPRITE_MAX_FILES { give back false }
+    pilot n = source.length()
+    if source.status() != 0 or n < SPRITE_HEADER_BYTES or n > SPRITE_MAX_FILE or n > SPRITE_MAX_RETAINED - sheet_bytes.length() { give back false }
+    for each i in 0..4 {
+        if source.byte_at(i) != "FKS1".byte_at(i) { give back false }
+    }
+    pilot w = sprite_u32(source, 4)
+    pilot h = sprite_u32(source, 8)
+    pilot colors = sprite_u32(source, 12)
+    pilot t = sprite_u32(source, 16)
+    if not sprite_dimensions_ok(w, h) or colors < 1 or colors > 256 or (t != SPRITE_TRANSPARENT_NONE and t >= colors) { give back false }
+    pilot data_at = SPRITE_HEADER_BYTES + colors * 3
+    if n != data_at + w * h { give back false }
+    for each i in data_at..n {
+        if source.byte_at(i) >= colors { give back false }
+    }
+    pilot offset = sheet_bytes.length()
+    sheet_bytes.reserve(offset + n)
+    if sheet_bytes.status() != 0 { sheet_bytes.clear_status() give back false }
+    for each i in 0..n { sheet_bytes.write_byte(source.byte_at(i)) }
+    if sheet_bytes.status() != 0 or sheet_bytes.length() != offset + n {
+        sheet_bytes.clear_status()
+        sheet_bytes.truncate(offset)
+        give back false
+    }
+    sheet_names.push(name)
+    sheet_offsets.push(offset)
+    sheet_widths.push(w)
+    sheet_heights.push(h)
+    sheet_colors.push(colors)
+    pilot mut transparent = t
+    if t == SPRITE_TRANSPARENT_NONE { transparent = 0 - 1 }
+    sheet_transparency.push(transparent)
+    give back true
+}
+
+task sprite_add_file(name: word, path: word) -> bool {
+    if name == "" or name.byte_length() > 1024 or sprite_find(name) >= 0 or sheet_names.length() >= SPRITE_MAX_FILES { give back false }
+    pilot ticket = fs::read_bytes_limit_ticket(path, sprite_file_limit())
+    if not fs::result_ok(ticket) {
+        fs::result_release(ticket)
+        give back false
+    }
+    pilot bytes = fs::result_bytes(ticket)
+    fs::result_release(ticket)
+    pilot accepted = sprite_add(name, bytes)
+    bytes.release()
+    give back accepted
+}
+
+-- Resolve one bounded crop by its explicit preloaded name. Return -1 on
+-- refusal; coordinates never use unchecked addition.
+task sprite_crop_index(name: word, x: int, y: int, w: int, h: int) -> int {
+    pilot i = sprite_find(name)
+    if i < 0 or not sprite_dimensions_ok(w, h) or w > SPRITE_MAX_CROP / h { give back 0 - 1 }
+    pilot sw = sheet_widths[i]
+    pilot sh = sheet_heights[i]
+    if x < 0 or y < 0 or w > sw or h > sh or x > sw - w or y > sh - h { give back 0 - 1 }
+    give back i
+}
+
+-- Caller-owned destination. Keeps host-owned storage separate from the VM.
+-- No partial output survives a refusal.
+task sprite_crop_bytes(name: word, x: int, y: int, w: int, h: int, out: ByteBuffer) -> bool {
+    out.clear_status()
+    out.clear()
+    pilot i = sprite_crop_index(name, x, y, w, h)
+    if i < 0 { give back false }
+    out.reserve(w * h)
+    if out.status() != 0 { give back false }
+    pilot sw = sheet_widths[i]
+    pilot data_at = sheet_offsets[i] + SPRITE_HEADER_BYTES + sheet_colors[i] * 3
+    for each row in 0..h {
+        pilot at = data_at + (y + row) * sw + x
+        for each col in 0..w { out.write_byte(sheet_bytes.byte_at(at + col)) }
+    }
+    if out.status() != 0 or out.length() != w * h {
+        out.clear_status()
+        out.clear()
+        give back false
+    }
+    give back true
+}
+
+-- [width, height, transparent, palette, pixels], or empty text (invalid).
+-- Build a single bounded JSON text, without repeated prefix concatenation.
+-- The caller can cache the crop as a script-owned list and use gfx::blit.
+task sprite_crop_json(name: word, x: int, y: int, w: int, h: int) -> word {
+    pilot i = sprite_crop_index(name, x, y, w, h)
+    if i < 0 { give back "" }
+    pilot sw = sheet_widths[i]
+    pilot colors = sheet_colors[i]
+    pilot offset = sheet_offsets[i] + SPRITE_HEADER_BYTES
+    pilot data_at = offset + colors * 3
+    pilot out = ByteBuffer::with_capacity(w * h * 4 + colors * 9 + 64)
+    out.write_word("[" + w.to_word() + "," + h.to_word() + "," + sheet_transparency[i].to_word() + ",[")
+    for each k in 0..colors {
+        if k != 0 { out.write_byte(44) }
+        pilot at = offset + k * 3
+        pilot rgb = (sheet_bytes.byte_at(at) << 16) | (sheet_bytes.byte_at(at + 1) << 8) | sheet_bytes.byte_at(at + 2)
+        out.write_word(rgb.to_word())
+    }
+    out.write_word("],[")
+    for each row in 0..h {
+        pilot at = data_at + (y + row) * sw + x
+        for each col in 0..w {
+            if row != 0 or col != 0 { out.write_byte(44) }
+            out.write_word(sheet_bytes.byte_at(at + col).to_word())
+        }
+    }
+    out.write_word("]]")
+    pilot mut cropped = ""
+    if out.status() == 0 { cropped = out.to_word() }
+    out.release()
+    give back cropped
+}

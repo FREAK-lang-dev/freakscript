@@ -1,0 +1,187 @@
+-- Strict indexed PNG admission (8-bit, no interlace) using zlib only for
+-- checksum and bounded exact-size inflation. Everything else is FREAK.
+-- Normative reference: W3C PNG 3rd ed., 24 June 2025, and zlib uncompress2.
+extern task fks_png_crc32(input: ByteBuffer, offset: int, count: int) -> int
+extern task fks_png_inflate(input: ByteBuffer, output: ByteBuffer, expected: int) -> int
+
+fixed pilot PNG_MAX_BYTES = 16777216
+fixed pilot PNG_MAX_IDAT = 4194304
+fixed pilot PNG_MAX_PIXELS = 1048576
+fixed pilot PNG_MAX_DIM = 4096
+fixed pilot PNG_MAX_CHUNKS = 4096
+
+task png_limit() -> int { give back PNG_MAX_BYTES }
+task png_u32(b: ByteBuffer, p: int) -> int {
+    give back (b.byte_at(p) << 24) | (b.byte_at(p + 1) << 16) | (b.byte_at(p + 2) << 8) | b.byte_at(p + 3)
+}
+task png_tag(b: ByteBuffer, p: int, tag: word) -> bool {
+    for each i in 0..4 {
+        if b.byte_at(p + i) != tag.byte_at(i) { give back false }
+    }
+    give back true
+}
+task png_type_ok(b: ByteBuffer, p: int) -> bool {
+    for each i in 0..4 {
+        pilot c = b.byte_at(p + i)
+        if not ((c >= 65 and c <= 90) or (c >= 97 and c <= 122)) { give back false }
+    }
+    -- PNG reserved bit: the third character must be uppercase.
+    give back b.byte_at(p + 2) >= 65 and b.byte_at(p + 2) <= 90
+}
+task png_write_u32(b: ByteBuffer, v: int) -> void {
+    b.write_byte(v & 255)
+    b.write_byte((v >> 8) & 255)
+    b.write_byte((v >> 16) & 255)
+    b.write_byte((v >> 24) & 255)
+}
+task png_abs(n: int) -> int {
+    if n < 0 { give back 0 - n }
+    give back n
+}
+task png_paeth(a: int, b: int, c: int) -> int {
+    pilot p = a + b - c
+    pilot pa = png_abs(p - a)
+    pilot pb = png_abs(p - b)
+    pilot pc = png_abs(p - c)
+    if pa <= pb and pa <= pc { give back a }
+    if pb <= pc { give back b }
+    give back c
+}
+task png_unfilter(raw: ByteBuffer, pixels: ByteBuffer, w: int, h: int, colors: int) -> bool {
+    pixels.clear_status()
+    pixels.clear()
+    pixels.reserve(w * h)
+    if pixels.status() != 0 { give back false }
+    for each y in 0..h {
+        pilot pos = y * (w + 1)
+        pilot filter = raw.byte_at(pos)
+        if filter > 4 { give back false }
+        for each x in 0..w {
+            pilot mut a = 0
+            pilot mut b = 0
+            pilot mut c = 0
+            if x > 0 { a = pixels.byte_at(y * w + x - 1) }
+            if y > 0 { b = pixels.byte_at((y - 1) * w + x) }
+            if x > 0 and y > 0 { c = pixels.byte_at((y - 1) * w + x - 1) }
+            pilot mut pred = 0
+            if filter == 1 { pred = a }
+            else if filter == 2 { pred = b }
+            else if filter == 3 { pred = (a + b) / 2 }
+            else if filter == 4 { pred = png_paeth(a, b, c) }
+            pilot idx = (raw.byte_at(pos + 1 + x) + pred) & 255
+            if idx >= colors { give back false }
+            pixels.write_byte(idx)
+            if pixels.status() != 0 { give back false }
+        }
+    }
+    give back pixels.length() == w * h
+}
+
+-- Write a fully validated FKS1 sheet to output. Source and output must be
+-- distinct native buffers; the caller owns both. On failure output is empty.
+task png_decode_body(source: ByteBuffer, output: ByteBuffer, compressed: ByteBuffer, palette: ByteBuffer, raw: ByteBuffer, pixels: ByteBuffer) -> bool {
+    pilot n = source.length()
+    if source.status() != 0 or n < 57 or n > PNG_MAX_BYTES { give back false }
+    pilot sig = [137, 80, 78, 71, 13, 10, 26, 10]
+    for each i in 0..8 {
+        if source.byte_at(i) != sig[i] { give back false }
+    }
+    pilot mut at = 8
+    pilot mut chunks = 0
+    pilot mut w = 0
+    pilot mut h = 0
+    pilot mut colors = 0
+    pilot mut transparent = 4294967295
+    pilot mut header = false
+    pilot mut got_palette = false
+    pilot mut got_trns = false
+    pilot mut got_data = false
+    pilot mut data_closed = false
+    pilot mut got_end = false
+    repeat while at < n {
+        chunks += 1
+        if chunks > PNG_MAX_CHUNKS or n - at < 12 { give back false }
+        pilot len = png_u32(source, at)
+        if len > 2147483647 or len > n - at - 12 { give back false }
+        pilot typ = at + 4
+        pilot body = at + 8
+        if not png_type_ok(source, typ) { give back false }
+        if fks_png_crc32(source, typ, len + 4) != png_u32(source, body + len) { give back false }
+        if not header and not png_tag(source, typ, "IHDR") { give back false }
+        if got_data and not png_tag(source, typ, "IDAT") { data_closed = true }
+        if png_tag(source, typ, "IHDR") {
+            if header or len != 13 or chunks != 1 { give back false }
+            w = png_u32(source, body)
+            h = png_u32(source, body + 4)
+            if w <= 0 or h <= 0 or w > PNG_MAX_DIM or h > PNG_MAX_DIM or w > PNG_MAX_PIXELS / h { give back false }
+            if source.byte_at(body + 8) != 8 or source.byte_at(body + 9) != 3 or source.byte_at(body + 10) != 0 or source.byte_at(body + 11) != 0 or source.byte_at(body + 12) != 0 { give back false }
+            header = true
+        } else if png_tag(source, typ, "PLTE") {
+            if got_palette or got_data or len < 3 or len > 768 or len % 3 != 0 { give back false }
+            colors = len / 3
+            for each i in 0..len { palette.write_byte(source.byte_at(body + i)) }
+            if palette.status() != 0 { give back false }
+            got_palette = true
+        } else if png_tag(source, typ, "tRNS") {
+            if got_trns or got_data or not got_palette or len < 1 or len > colors { give back false }
+            for each i in 0..len {
+                pilot alpha = source.byte_at(body + i)
+                if alpha == 0 {
+                    if transparent != 4294967295 { give back false }
+                    transparent = i
+                } else if alpha != 255 { give back false }
+            }
+            got_trns = true
+        } else if png_tag(source, typ, "IDAT") {
+            if not got_palette or data_closed or len > PNG_MAX_IDAT - compressed.length() { give back false }
+            compressed.reserve(compressed.length() + len)
+            if compressed.status() != 0 { give back false }
+            for each i in 0..len { compressed.write_byte(source.byte_at(body + i)) }
+            if compressed.status() != 0 { give back false }
+            got_data = true
+        } else if png_tag(source, typ, "IEND") {
+            if not got_data or len != 0 or body != n - 4 { give back false }
+            got_end = true
+            at = n
+            break
+        } else {
+            -- Unknown ancillary chunks are skipped only after CRC validation.
+            -- APNG is explicitly refused rather than silently dropping frames.
+            if source.byte_at(typ) <= 90 or png_tag(source, typ, "acTL") or png_tag(source, typ, "fcTL") or png_tag(source, typ, "fdAT") { give back false }
+        }
+        at = body + len + 4
+    }
+    if not got_end or not got_palette or compressed.length() == 0 { give back false }
+    pilot expected = (w + 1) * h
+    if fks_png_inflate(compressed, raw, expected) != 1 or raw.length() != expected { give back false }
+    if not png_unfilter(raw, pixels, w, h, colors) { give back false }
+    output.reserve(20 + colors * 3 + pixels.length())
+    if output.status() != 0 { give back false }
+    output.write_word("FKS1")
+    png_write_u32(output, w)
+    png_write_u32(output, h)
+    png_write_u32(output, colors)
+    png_write_u32(output, transparent)
+    for each i in 0..palette.length() { output.write_byte(palette.byte_at(i)) }
+    for each i in 0..pixels.length() { output.write_byte(pixels.byte_at(i)) }
+    give back output.status() == 0 and output.length() == 20 + colors * 3 + w * h
+}
+
+task png_decode(source: ByteBuffer, output: ByteBuffer) -> bool {
+    output.clear_status()
+    output.clear()
+    pilot compressed = ByteBuffer::new()
+    pilot palette = ByteBuffer::with_capacity(768)
+    pilot raw = ByteBuffer::new()
+    pilot pixels = ByteBuffer::new()
+    pilot accepted = png_decode_body(source, output, compressed, palette, raw, pixels)
+    compressed.release()
+    palette.release()
+    raw.release()
+    pixels.release()
+    if not accepted {
+        output.clear_status()
+        output.clear()
+    }
+    give back accepted
+}

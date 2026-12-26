@@ -1,0 +1,56 @@
+use self::png::{png_decode, png_limit}
+
+task main() -> int {
+    if process::args_count() != 3 {
+        say_err("usage: fks-png-pack input.png output.fksheet")
+        give back 2
+    }
+    pilot source_path = process::arg(1)
+    pilot output_path = process::arg(2)
+    if fs::exists(output_path) {
+        say_err("refusing to overwrite an existing sheet")
+        give back 1
+    }
+    pilot ticket = fs::read_bytes_limit_ticket(source_path, png_limit())
+    if not fs::result_ok(ticket) {
+        fs::result_release(ticket)
+        say_err("could not read bounded PNG")
+        give back 1
+    }
+    pilot input = fs::result_bytes(ticket)
+    fs::result_release(ticket)
+    pilot output = ByteBuffer::new()
+    if not png_decode(input, output) {
+        say_err("PNG refused: expected noninterlaced 8-bit indexed PNG with at most one fully transparent palette entry")
+        input.release()
+        output.release()
+        give back 1
+    }
+    input.release()
+    pilot stage = fs::temp_dir(".", "fks-png-pack-")
+    if not fs::result_ok(stage) {
+        fs::result_release(stage)
+        output.release()
+        say_err("could not create private output stage")
+        give back 1
+    }
+    pilot temp_path = fs::result_word(stage) + "/sheet"
+    pilot written = fs::write_bytes_checked(temp_path, output)
+    output.release()
+    pilot mut published_ok = fs::result_ok(written)
+    fs::result_release(written)
+    if published_ok {
+        pilot published = fs::rename_new_checked(temp_path, output_path)
+        published_ok = fs::result_ok(published)
+        fs::result_release(published)
+    }
+    pilot cleanup = fs::remove_temp_dir_checked(stage)
+    pilot cleaned = fs::result_ok(cleanup)
+    fs::result_release(cleanup)
+    fs::result_release(stage)
+    if not published_ok or not cleaned {
+        say_err("could not publish sheet without replacement or clean output stage")
+        give back 1
+    }
+    give back 0
+}

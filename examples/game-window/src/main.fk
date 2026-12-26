@@ -1,5 +1,5 @@
 -- Optional Windows host using the existing std::ui implementation.
-use freakscript::{game_load, game_step, game_set_key, game_repeat_key, game_focus_lost, game_set_mouse_position, game_set_mouse_button, game_add_mouse_scroll, game_error, game_audio_add_file, game_audio_active, game_audio_mix, game_audio_sample_rate, game_audio_frame_bytes}
+use freakscript::{game_load, game_step, game_set_key, game_repeat_key, game_focus_lost, game_set_mouse_position, game_set_mouse_button, game_add_mouse_scroll, game_error, game_audio_add_file, game_sprite_add_file, game_audio_active, game_audio_mix, game_audio_sample_rate, game_audio_frame_bytes}
 use std::ui::{event_quit, event_key, event_focus, event_mouse, event_scroll, mouse_left, mouse_right, mouse_middle, key_a, key_z, key_left, key_right, key_up, key_down, key_space, key_enter, key_escape, key_tab, key_backspace, key_delete}
 
 -- The optional WinMM transport is only linked by this Windows example.
@@ -106,7 +106,7 @@ task poll(handle: int) -> bool {
 task main() -> int {
     pilot argc = process::args_count()
     if argc != 2 and argc < 5 {
-        say_err("usage: fks-game-window script.fks [width height scale [wav ...]]")
+        say_err("usage: fks-game-window script.fks [width height scale [wav-or-fksheet ...]]")
         give back 2
     }
     pilot path = process::arg(1)
@@ -133,12 +133,14 @@ task main() -> int {
     }
     -- Every path is selected explicitly by the launching user, before the
     -- first frame. The script can play only these preloaded names.
-    pilot audio_enabled = argc > 5
+    pilot mut audio_enabled = false
     for each i in 5..argc {
         pilot asset = process::arg(i)
-        if not game_audio_add_file(asset, asset) {
-            say_err("could not admit WAV: " + asset)
-            give back 1
+        if asset.ends_with(".fksheet") {
+            if not game_sprite_add_file(asset, asset) { say_err("could not admit sprite sheet: " + asset) give back 1 }
+        } else {
+            if not game_audio_add_file(asset, asset) { say_err("could not admit WAV: " + asset) give back 1 }
+            audio_enabled = true
         }
     }
     pilot rate = game_audio_sample_rate()

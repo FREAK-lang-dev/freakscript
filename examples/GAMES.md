@@ -225,3 +225,9 @@ executable with `--bench`: it reports nanoseconds for 1,000 checked 240-frame
 blocks of four concurrent voices (two sample rates, mono and stereo) and
 validates each sample outside the timed interval. The benchmark excludes
 device I/O and window pacing. See [measurements](../bench/game-qualification/README.md).
+
+## Preloaded sprite sheets
+
+Use the optional [indexed PNG asset packer](png-pack/README.md) to create a checked `.fksheet` from a noninterlaced 8-bit indexed PNG (opaque or one fully transparent palette entry). The default game host does not decode PNG at runtime. Pass `.fksheet` paths alongside the existing WAV arguments; files are loaded once, before any frame, and are admitted under the exact supplied path string. Scripts can crop a validated sheet using `asset::crop(name,x,y,width,height)` and cache the resulting `[width,height,transparent,palette,pixels]` list. No file I/O is offered inside frames. Use `gfx::blit` with its indices and transparent index, then `gfx::present` with the palette. The native API explicitly exposes `game_sprite_add(name, sheet)` and `game_sprite_add_file(name, path)`. See the packer docs for format, limitations and build instructions.
+
+`asset::pixels(name,x,y,width,height)` is the packed alternative returning `PixelBuffer`; cache palette/transparency metadata from `asset::crop`, then blit the packed pixels with the same fast path. Both calls share the same bounded per-frame crop allowance.

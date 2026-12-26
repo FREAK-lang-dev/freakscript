@@ -1,6 +1,7 @@
 -- Optional single-VM game host. No platform graphics or audio device dependency.
 -- Only this module owns the script VM while a game is loaded.
-use self::core::{fks_enable_gfx, fks_reset, fks_load, fks_run, fks_call, fks_resume, fks_push_int, fks_host_task, fks_host_modules, fks_grant, fks_set_budget, fks_error, fks_host_name, fks_arg_count, fks_arg_type, fks_arg_word, fks_arg_int, fks_arg_num, fks_arg_bool, fks_arg_indexed_rgba, fks_frame_dimensions_ok, fks_return_nobody, fks_return_int, fks_return_bool, fks_result_type, fks_result_bool, fks_heap_cells, fks_collect}
+use self::core::{fks_enable_gfx, fks_reset, fks_load, fks_run, fks_call, fks_resume, fks_push_int, fks_host_task, fks_host_modules, fks_grant, fks_set_budget, fks_error, fks_host_name, fks_arg_count, fks_arg_type, fks_arg_word, fks_arg_int, fks_arg_num, fks_arg_bool, fks_arg_indexed_rgba, fks_frame_dimensions_ok, fks_return_nobody, fks_return_int, fks_return_bool, fks_return_json, fks_return_pixel_buffer, fks_result_type, fks_result_bool, fks_heap_cells, fks_collect}
+use self::sprite::{sprite_reset, sprite_add, sprite_add_file, sprite_crop_json, sprite_crop_bytes, sprite_crop_budget}
 use self::audio::{audio_reset, audio_load_wav, audio_play_volume, audio_playing, audio_stop, audio_stop_all, audio_active, audio_mix, audio_sample_rate, audio_frame_bytes, audio_wav_limit}
 
 -- Per-frame work limits, not security isolation. A host call is also bounded
@@ -173,6 +174,17 @@ task game_error() -> word { give back game_why }
 
 -- Only the native host explicitly admits assets. Scripts can name an admitted
 -- asset, but cannot load files or trigger blocking I/O during a frame.
+-- Explicit host-side indexed sheet admission; no script file I/O.
+task game_sprite_add(name: word, sheet: ByteBuffer) -> bool {
+    if not game_active { give back false }
+    give back sprite_add(name, sheet)
+}
+
+task game_sprite_add_file(name: word, path: word) -> bool {
+    if not game_active { give back false }
+    give back sprite_add_file(name, path)
+}
+
 task game_audio_find(name: word) -> int {
     for each k in 0..game_audio_names.length() {
         if game_audio_names[k] == name { give back game_audio_clips[k] }
@@ -237,6 +249,7 @@ task game_fail(why: word, out: ByteBuffer) -> int {
 task game_load(name: word, source: word, width: int, height: int, scale: int) -> bool {
     game_active = false
     audio_reset()
+    sprite_reset()
     game_audio_names.clear()
     game_audio_clips.clear()
     game_why = ""
@@ -266,6 +279,8 @@ task game_load(name: word, source: word, width: int, height: int, scale: int) ->
     fks_host_task("input", "mouse_pressed", 1)
     fks_host_task("input", "mouse_released", 1)
     fks_host_task("input", "mouse_scroll", 0)
+    fks_host_task("asset", "crop", 5)
+    fks_host_task("asset", "pixels", 5)
     fks_host_task("audio", "play", 3)
     fks_host_task("audio", "stop", 1)
     fks_host_task("audio", "playing", 1)
@@ -302,6 +317,7 @@ task game_step(delta_ms: int, out: ByteBuffer) -> int {
     pilot mut st = fks_call("frame", 3)
     pilot mut presented = false
     pilot mut calls = 0
+    pilot mut crop_remaining = sprite_crop_budget()
     repeat while st == 1 {
         calls += 1
         if calls > GAME_HOST_CALL_BUDGET { give back game_fail("too many host calls in a frame", out) }
@@ -333,6 +349,28 @@ task game_step(delta_ms: int, out: ByteBuffer) -> int {
             else if host == "input::mouse_y" { fks_return_int(game_mouse_y) }
             else if host == "input::mouse_scroll" { fks_return_int(game_mouse_scroll) }
             else { fks_return_bool(game_mouse_x >= 0) }
+        } else if host == "asset::crop" or host == "asset::pixels" {
+            if fks_arg_count() != 5 or fks_arg_type(0) != "word" {
+                give back game_fail("sprite crop requires name, x, y, width, height", out)
+            }
+            for each k in 1..5 {
+                if fks_arg_type(k) != "int" { give back game_fail("sprite crop coordinates must be ints", out) }
+            }
+            pilot w = fks_arg_int(3)
+            pilot h = fks_arg_int(4)
+            if w <= 0 or h <= 0 or w > crop_remaining / h { give back game_fail("sprite crop exceeds frame crop budget", out) }
+            if host == "asset::crop" {
+                pilot payload = sprite_crop_json(fks_arg_word(0), fks_arg_int(1), fks_arg_int(2), w, h)
+                if payload == "" or not fks_return_json(payload) { give back game_fail("invalid or unadmitted sprite crop", out) }
+            } else {
+                pilot bytes = ByteBuffer::new()
+                pilot admitted = sprite_crop_bytes(fks_arg_word(0), fks_arg_int(1), fks_arg_int(2), w, h, bytes)
+                pilot mut published = false
+                if admitted { published = fks_return_pixel_buffer(bytes) }
+                bytes.release()
+                if not published { give back game_fail("invalid or unadmitted packed sprite crop", out) }
+            }
+            crop_remaining -= w * h
         } else if host == "audio::play" {
             if fks_arg_count() != 3 or fks_arg_type(0) != "word" or fks_arg_type(2) != "bool" {
                 give back game_fail("audio::play requires asset, volume and loop", out)
