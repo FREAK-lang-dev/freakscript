@@ -1,0 +1,87 @@
+-- Distinct integer and boolean keys deliberately share values/hashes.
+-- U+00E9 and e+U+0301 are byte-distinct, not normalized map keys.
+pilot m = {}
+m["café"] = 1
+m["cafe\u{301}"] = 2
+m[""] = 3
+m[1] = 4
+m[-1] = 5
+m[true] = 6
+m[false] = 7
+m["🙂"] = 3.25
+say m["café"]
+say m["cafe\u{301}"]
+say m.keys()
+say m[-1]
+say m[1]
+say m[true]
+say m[false]
+say m["🙂"]
+say m.remove(-1)
+say m.has(-1)
+say m.has(1)
+m[-1] = 9
+say m.keys()
+m["café"] = 11
+say m.keys()
+pilot composed = "caf" + "é"
+say m[composed]
+say m.get("missing")
+pilot mut lookup = "café"
+pilot val = 19.5
+m[lookup] = val
+say m[lookup]
+say m.remove("café")
+say m.has(composed)
+m.clear()
+say m.length()
+say m.keys()
+-- Grow the actual table through several arena compactions, remove entries
+-- (including their word roots), then repopulate with distinct words.
+for each i in 0..40000 { m["old:{i}:κ"] = i }
+for each i in 0..20000 { m.remove("old:{i}:κ") }
+for each i in 0..40000 { m["new:{i}:😀"] = i + 1 }
+pilot mut sum = 0
+for each i in 20000..40000 { sum += m["old:{i}:κ"] }
+for each i in 0..40000 { sum += m["new:{i}:😀"] }
+say m.length()
+say sum
+say m.has("old:19999:κ")
+say m.has("old:20000:κ")
+say m.keys()[0]
+say m.keys()[m.length() - 1]
+say m.copy() == m
+-- Clear and reuse the table after both word and arena churn.
+m.clear()
+m["old:0:κ"] = 42
+say m.keys()
+say m["old:0:κ"]
+--> 1
+--> 2
+--> ["café", "café", "", 1, -1, true, false, "🙂"]
+--> 5
+--> 4
+--> 6
+--> 7
+--> 3.25
+--> some(5)
+--> false
+--> true
+--> ["café", "café", "", 1, true, false, "🙂", -1]
+--> ["café", "café", "", 1, true, false, "🙂", -1]
+--> 11
+--> nobody
+--> 19.5
+--> some(19.5)
+--> false
+--> 0
+--> []
+--> 60000
+--> 1400010000
+--> false
+--> true
+--> old:20000:κ
+--> new:39999:😀
+--> true
+--> ["old:0:κ"]
+--> 42

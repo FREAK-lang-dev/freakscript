@@ -644,13 +644,16 @@ task box_new(tag: int, t: int, i: int, f: num) -> int {
 -- ── maps: insertion-ordered, open addressing over entry indexes ──────────
 -- entries: 2 slots per entry (key, value) in the object's block; ob_len =
 -- entries used (tombstones included), ob_c = live entries. The index block
--- (ob_a = start, ob_b = capacity) holds entry index + 1, 0 = empty.
+-- (ob_a = start, ob_b = capacity) holds the hash in each cell's tag
+-- and entry index + 1 in its payload, where 0 means empty.
 
+-- Use the runtime's existing allocation-free stable FNV-1a word checksum
+-- (nonnegative int). Hash collisions still require exact word equality.
 task key_hash(t: int, i: int) -> int {
     if t == T_WORD {
         pilot known = st_hash[i]
         if known >= 0 { give back known }
-        pilot h = word_hash(st_text[i])
+        pilot h = st_text[i].checksum()
         st_hash[i] = h
         give back h
     }
@@ -667,38 +670,52 @@ task key_ok(t: int) -> bool {
     give back t == T_WORD or t == T_INT or t == T_BOOL
 }
 
-task key_eq(t1: int, i1: int, t2: int, i2: int) -> bool {
-    if t1 != t2 { give back false }
-    if t1 == T_WORD { give back i1 == i2 or st_text[i1] == st_text[i2] }
-    give back i1 == i2
-}
-
 task map_new(cap: int) -> int {
     pilot mut c = 8
     repeat while c < cap * 2 { c = c * 2 }
     pilot id = ob_new(T_MAP, cap * 2)
-    ob_a_set(id, ar_alloc(c))
+    pilot idx = ar_alloc(c)
+    ob_a_set(id, idx)
     ob_b_set(id, c)
-    for each k in 0..c { ar_i_set(ob_a(id) + k, 0) }
+    memset(ar_m + (idx << 4), 0, c << 4)
     give back id
+}
+
+-- Every table capacity is a positive power of two, so masking is equivalent
+-- to the previous nonnegative remainder. The live-entry order stays separate.
+-- Return the key's entry index, or -(slot+1) for the first empty slot.
+-- A full-table traversal returns -(cap+1); insertion growth handles this.
+task map_probe(id: int, t: int, i: int, hash: int) -> int {
+    pilot cap = ob_b(id)
+    pilot mask = cap - 1
+    pilot idx = ob_a(id)
+    pilot es = ob_start(id)
+    pilot mut s = hash & mask
+    pilot mut probes = 0
+    repeat while probes < cap {
+        pilot e = ar_i(idx + s)
+        if e == 0 { give back 0 - s - 1 }
+        pilot ek = es + (e - 1) * 2
+        if ar_t(idx + s) == hash and ar_t(ek) == t {
+            pilot old = ar_i(ek)
+            if old == i { give back e - 1 }
+            -- A hash match still compares bytes: distinct words can
+            -- share a hash. The index hash is in an otherwise unused cell.
+            if t == T_WORD and st_text[old] == st_text[i] {
+                give back e - 1
+            }
+        }
+        s = (s + 1) & mask
+        probes += 1
+    }
+    give back 0 - cap - 1
 }
 
 -- Entry index of a key, or -1.
 task map_find(id: int, t: int, i: int) -> int {
-    pilot cap = ob_b(id)
-    pilot idx = ob_a(id)
-    pilot es = ob_start(id)
-    pilot mut s = key_hash(t, i) % cap
-    pilot mut probes = 0
-    repeat while probes < cap {
-        pilot e = ar_i(idx + s)
-        if e == 0 { give back 0 - 1 }
-        pilot ek = es + (e - 1) * 2
-        if ar_t(ek) != T_TOMB and key_eq(ar_t(ek), ar_i(ek), t, i) { give back e - 1 }
-        s = (s + 1) % cap
-        probes += 1
-    }
-    give back 0 - 1
+    pilot e = map_probe(id, t, i, key_hash(t, i))
+    if e < 0 { give back 0 - 1 }
+    give back e
 }
 
 task map_rebuild(id: int, want: int) -> void {
@@ -722,25 +739,35 @@ task map_rebuild(id: int, want: int) -> void {
     ob_len_set(id, n)
     ob_c_set(id, n)
     pilot idx = ar_alloc(cap)
-    for each k in 0..cap { ar_i_set(idx + k, 0) }
+    memset(ar_m + (idx << 4), 0, cap << 4)
     ob_a_set(id, idx)
     ob_b_set(id, cap)
     for each e in 0..n {
         pilot k = nb + e * 2
-        pilot mut s = key_hash(ar_t(k), ar_i(k)) % cap
-        repeat while ar_i(idx + s) != 0 { s = (s + 1) % cap }
+        pilot hash = key_hash(ar_t(k), ar_i(k))
+        pilot mut s = hash & (cap - 1)
+        repeat while ar_i(idx + s) != 0 { s = (s + 1) & (cap - 1) }
+        ar_t_set(idx + s, hash)
         ar_i_set(idx + s, e + 1)
     }
 }
 
 task map_set(id: int, kt: int, ki: int, kf: num, t: int, i: int, f: num) -> void {
-    pilot e = map_find(id, kt, ki)
+    pilot hash = key_hash(kt, ki)
+    pilot e = map_probe(id, kt, ki, hash)
     if e >= 0 {
         slot_set(ob_start(id) + e * 2 + 1, t, i, f)
         give back
     }
+    -- Reuse the empty slot found by the unsuccessful lookup. Only if the
+    -- table grows (or compacts tombstones) does that slot become invalid.
+    pilot mut s = 0 - e - 1
     if (ob_len(id) + 1) * 2 > ob_cap(id) or (ob_len(id) + 1) * 2 > ob_b(id) {
         map_rebuild(id, ob_c(id) * 2 + 4)
+        pilot mask = ob_b(id) - 1
+        pilot idx = ob_a(id)
+        s = hash & mask
+        repeat while ar_i(idx + s) != 0 { s = (s + 1) & mask }
     }
     pilot n = ob_len(id)
     pilot es = ob_start(id)
@@ -748,20 +775,15 @@ task map_set(id: int, kt: int, ki: int, kf: num, t: int, i: int, f: num) -> void
     slot_set(es + n * 2 + 1, t, i, f)
     ob_len_set(id, n + 1)
     ob_c_set(id, ob_c(id) + 1)
-    pilot cap = ob_b(id)
-    pilot idx = ob_a(id)
-    pilot mut s = key_hash(kt, ki) % cap
-    repeat while ar_i(idx + s) != 0 { s = (s + 1) % cap }
-    ar_i_set(idx + s, n + 1)
+    pilot q = ob_a(id) + s
+    ar_t_set(q, hash)
+    ar_i_set(q, n + 1)
 }
 
-task map_remove(id: int, t: int, i: int) -> int {
-    pilot e = map_find(id, t, i)
-    if e < 0 { give back 0 - 1 }
+task map_remove_at(id: int, e: int) -> void {
     pilot k = ob_start(id) + e * 2
     ar_t_set(k, T_TOMB)
     ob_c_set(id, ob_c(id) - 1)
-    give back e
 }
 
 -- ── display ──────────────────────────────────────────────────────────────
@@ -6103,6 +6125,16 @@ task vm_loop() -> int {
                     tr = T_INT
                     xr = pixels_read(xa, xb)
                 }
+                if ta == T_MAP and key_ok(tb) {
+                    pilot e = map_find(xa, tb, xb)
+                    if e >= 0 {
+                        pilot q = ob_start(xa) + e * 2 + 1
+                        hit = true
+                        tr = ar_t(q)
+                        xr = ar_i(q)
+                        if tr == T_NUM { nr = ar_f(q) }
+                    }
+                }
                 if not hit {
                     if unfuse(a, b, depth) { index_op() }
                 }
@@ -6162,6 +6194,20 @@ task vm_loop() -> int {
                     if value >= 0 and value < FRAME_PALETTE_MAX {
                         hit = true
                         pixels_write(xa, xb, value)
+                    }
+                }
+                if c != 0 and ta == T_MAP and key_ok(tb) {
+                    if c >= IMM0 and c < LOCAL0 {
+                        hit = true
+                        map_set(xa, tb, xb, 0.0, T_INT, c - IMM_ZERO, 0.0)
+                    } else {
+                        pilot mut v = c
+                        if c >= LOCAL0 { v = fbase + c - LOCAL0 }
+                        pilot tv = vs_t(v)
+                        if tv != T_UNDEF {
+                            hit = true
+                            map_set(xa, tb, xb, 0.0, tv, vs_i(v), vs_f(v))
+                        }
                     }
                 }
                 if not hit { set_index_slow(a, b, c, depth) }
@@ -8461,7 +8507,7 @@ task nat_map(code: int) -> void {
             if e < 0 { ret_nobody() } else {
                 pilot q = s + e * 2 + 1
                 ret_some(ar_t(q), ar_i(q), ar_f(q))
-                map_remove(id, at_t(1), at_i(1))
+                map_remove_at(id, e)
             }
         }
         506 -> {
@@ -8533,7 +8579,7 @@ task nat_map(code: int) -> void {
             ob_len_set(id, 0)
             ob_c_set(id, 0)
             pilot idx = ob_a(id)
-            for each k in 0..ob_b(id) { ar_i_set(idx + k, 0) }
+            memset(ar_m + (idx << 4), 0, ob_b(id) << 4)
         }
         _ -> { curse("internal: bad native {code}") }
     }
