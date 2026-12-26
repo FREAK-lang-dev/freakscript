@@ -1,0 +1,126 @@
+use self::audio::{audio_reset, audio_load_wav, audio_play, audio_playing, audio_stop, audio_stop_all, audio_mix}
+use std::test::{test_assert}
+
+task u16(b: ByteBuffer, value: int) -> void {
+    b.write_byte(value & 255)
+    b.write_byte((value >> 8) & 255)
+}
+task u32(b: ByteBuffer, value: int) -> void {
+    u16(b, value)
+    u16(b, value >> 16)
+}
+task wav(rate: int, channels: int, samples: List<int>) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    pilot size = samples.length() * 2
+    b.write_word("RIFF")
+    u32(b, 36 + size)
+    b.write_word("WAVEfmt ")
+    u32(b, 16)
+    u16(b, 1)
+    u16(b, channels)
+    u32(b, rate)
+    u32(b, rate * channels * 2)
+    u16(b, channels * 2)
+    u16(b, 16)
+    b.write_word("data")
+    u32(b, size)
+    for each k in 0..samples.length() { u16(b, samples[k]) }
+    give back b
+}
+task s16(b: ByteBuffer, offset: int) -> int {
+    pilot v = b.byte_at(offset) | (b.byte_at(offset + 1) << 8)
+    if v >= 32768 { give back v - 65536 }
+    give back v
+}
+-- Optional report-only benchmark, not part of deterministic test gate.
+-- Call the compiled test executable with --bench.
+task bench_mixer() {
+    audio_reset()
+    pilot a = wav(48000, 1, [1000, 1000])
+    pilot b = wav(44100, 1, [2000, 2000])
+    pilot c = wav(48000, 2, [3000, 3000, 3000, 3000])
+    pilot d = wav(44100, 2, [4000, 4000, 4000, 4000])
+    test_assert("bench voice 1", audio_play(audio_load_wav(a), 500, true) > 0)
+    test_assert("bench voice 2", audio_play(audio_load_wav(b), 250, true) > 0)
+    test_assert("bench voice 3", audio_play(audio_load_wav(c), 1000, true) > 0)
+    test_assert("bench voice 4", audio_play(audio_load_wav(d), 750, true) > 0)
+    pilot out = ByteBuffer::new()
+    repeat 1000 times {
+        pilot start = time::monotonic_ns()
+        pilot mixed = audio_mix(240, out)
+        pilot ns = time::monotonic_ns() - start
+        test_assert("exact block length", mixed and out.length() == 960)
+        for each k in 0..480 { test_assert("exact four-voice sample", s16(out, k*2) == 7000) }
+        say ns
+    }
+    out.release()
+    a.release()
+    b.release()
+    c.release()
+    d.release()
+}
+
+task main() {
+    if process::args_count() > 1 {
+        bench_mixer()
+        give back
+    }
+    audio_reset()
+    pilot a = wav(48000, 1, [10000, -20000, 30000])
+    pilot b = wav(48000, 2, [20000, -10000, 30000, -30000])
+    pilot c1 = audio_load_wav(a)
+    pilot c2 = audio_load_wav(b)
+    test_assert("valid clips", c1 == 1 and c2 == 2)
+    pilot out = ByteBuffer::new()
+    test_assert("silence", audio_mix(2, out) and out.length() == 8 and s16(out, 0) == 0 and s16(out, 6) == 0)
+    pilot h1 = audio_play(c1, 1000, true)
+    pilot h2 = audio_play(c2, 1000, false)
+    test_assert("independent handles", h1 > 0 and h2 > h1)
+    test_assert("mix two voices", audio_mix(4, out) and out.length() == 16)
+    pilot want = [30000, 0, 10000, -32768, 30000, 30000, 10000, 10000]
+    for each i in 0..want.length() { test_assert("exact mixed sample", s16(out, i*2) == want[i]) }
+    test_assert("one shot ends", not audio_playing(h2) and audio_playing(h1))
+    test_assert("stop active", audio_stop(h1) and not audio_playing(h1))
+    test_assert("stale handle", not audio_stop(h1))
+    pilot h3 = audio_play(c1, 500, true)
+    test_assert("half gain and new handle", h3 > h2 and audio_mix(1, out) and s16(out, 0) == 5000 and s16(out, 2) == 5000)
+    pilot h4 = audio_play(c1, 1000, true)
+    pilot h5 = audio_play(c1, 1000, true)
+    pilot h6 = audio_play(c1, 1000, true)
+    test_assert("4 voices", h4 > 0 and h5 > 0 and h6 > 0)
+    test_assert("5th refuses", audio_play(c1, 1000, true) == 0)
+    test_assert("four voices sum in full precision", audio_mix(3, out) and s16(out, 0) == 20000 and s16(out, 2) == 20000)
+    test_assert("negative saturation", s16(out, 4) == -32768 and s16(out, 6) == -32768)
+    test_assert("positive saturation", s16(out, 8) == 32767 and s16(out, 10) == 32767)
+    test_assert("stop frees slot", audio_stop(h5) and audio_play(c1, 1000, false) > h6)
+    audio_stop_all()
+    test_assert("stop all", not audio_playing(h3) and audio_mix(1, out) and s16(out, 0) == 0)
+    pilot slow = wav(44100, 1, [0, 16000, 32000])
+    pilot c3 = audio_load_wav(slow)
+    test_assert("44.1 kHz clip", c3 == 3 and audio_play(c3, 1000, false) > 0)
+    test_assert("resample", audio_mix(4, out) and s16(out, 0) == 0 and s16(out, 4) == 14700 and s16(out, 8) == 29400 and s16(out, 12) == 32000)
+    test_assert("invalid block", not audio_mix(4097, out) and out.length() == 0)
+    test_assert("invalid gain", audio_play(c1, -1, false) == 0 and audio_play(c1, 1001, false) == 0)
+    a.set_byte(0, 0)
+    test_assert("bad RIFF", audio_load_wav(a) == 0)
+    a.set_byte(0, 82)
+    a.set_byte(4, 0)
+    test_assert("bad RIFF size", audio_load_wav(a) == 0)
+    b.set_byte(20, 3)
+    test_assert("not PCM", audio_load_wav(b) == 0)
+    b.set_byte(20, 1)
+    b.set_byte(32, 0)
+    test_assert("bad block alignment", audio_load_wav(b) == 0)
+    pilot empty_samples: List<int> = []
+    pilot empty = wav(48000, 1, empty_samples)
+    test_assert("empty refused", audio_load_wav(empty) == 0)
+    test_assert("invalid load didn't publish", audio_load_wav(slow) == 4)
+    audio_reset()
+    test_assert("old handle invalid after reset", not audio_playing(h6) and audio_play(c1, 1000, true) == 0)
+    test_assert("reset loads clean", audio_load_wav(slow) == 1 and audio_play(1, 1000, true) > h6)
+    out.release()
+    a.release()
+    b.release()
+    slow.release()
+    empty.release()
+}

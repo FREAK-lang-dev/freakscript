@@ -69,3 +69,28 @@ jobs:
 
       - name: Common core matches FREAK (bible section 12)
         run: sh tests/common_check.sh "$PWD/cli/src/main"
+
+      - name: Experimental game host smoke
+        run: |
+          set -eu
+          cd examples/game-headless
+          freak build --O2
+          out=$(./src/main ../christmas-lantern.fks 160 90 4 120)
+          printf '%s\n' "$out"
+          case "$out" in
+            "frames 120, final bytes 921600, frame work "*) ;;
+            *) exit 1 ;;
+          esac
+          sh ../../tests/audio_smoke.sh ./src/main ../audio-demo.fks
+          cd ../game-window
+          freak check src/main.fk
+          freak transpile src/main.fk --llvm-text --target=windows-x64
+
+      - name: WinMM buffer lifetime and failure controls (mock device)
+        run: |
+          set -eu
+          cc -std=c11 -O2 -Wall -Wextra -Werror -Itests/wave_mock \
+            -I"$RUNNER_TEMP/freak/freak/runtime" \
+            examples/game-window/native/waveout.c tests/wave_mock/test.c \
+            -o "$RUNNER_TEMP/fks-wave-mock"
+          "$RUNNER_TEMP/fks-wave-mock"

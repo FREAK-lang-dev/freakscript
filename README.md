@@ -87,6 +87,14 @@ the planned visual novel engine possible.
 Statuses: 0 done, 1 host call, 2 cursed, 3 load error. Capabilities
 (`fs`, `process`, `time`) are off until the host calls `fks_grant`.
 
+## Experimental game development
+
+See [the indexed-framebuffer game host](examples/GAMES.md): a native Windows
+window adapter, portable headless frame runner, held-key input, monotonic
+timing, native sprite blitting, a four-voice FREAK mixer with optional WinMM output,
+and small Christmas and audio demos. The host is opt-in; ordinary FreakScript
+scripts are unchanged. Real Windows device and latency qualification is pending.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).

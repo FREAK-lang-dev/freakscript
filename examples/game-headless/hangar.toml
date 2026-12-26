@@ -1,0 +1,9 @@
+[project]
+name = "fks-game-headless"
+version = "0.1.0"
+kind = "app"
+entry = "src/main.fk"
+description = "Portable deterministic frame runner for FreakScript games"
+
+[dependencies]
+freakscript = { path = "../.." }

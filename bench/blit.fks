@@ -1,0 +1,74 @@
+pilot mut dst = []
+pilot mut src = []
+
+task init(dw, dh, sw, sh) {
+    dst = []
+    src = []
+    repeat dw*dh times { dst.push(7) }
+    repeat sw*sh times with k { src.push(k%4) }
+}
+
+task blit_native(dw,dh,sw,sh,n) {
+    pilot mut count = 0
+    repeat n times with i {
+        pilot x = (i*31)%(dw+sw)-sw
+        pilot y = (i*17)%(dh+sh)-sh
+        count += gfx::blit(dst,dw,dh,src,sw,sh,x,y,0)
+    }
+    give back count
+}
+
+task blit_naive(dw,dh,sw,sh,n) {
+    pilot mut count = 0
+    repeat n times with i {
+        pilot x = (i*31)%(dw+sw)-sw
+        pilot y = (i*17)%(dh+sh)-sh
+        for each row in 0..sh {
+            for each col in 0..sw {
+                pilot dx = x+col
+                pilot dy = y+row
+                pilot v = src[row*sw+col]
+                if dx >= 0 and dx < dw and dy >= 0 and dy < dh and v != 0 {
+                    dst[dy*dw+dx] = v
+                    count += 1
+                }
+            }
+        }
+    }
+    give back count
+}
+
+task blit_checked(dw,dh,sw,sh,n) {
+    pilot mut count = 0
+    repeat n times with i {
+        -- Same per-source-cell and participating destination admission as native.
+        pilot x = (i*31)%(dw+sw)-sw
+        pilot y = (i*17)%(dh+sh)-sh
+        for each row in 0..sh {
+            for each col in 0..sw {
+                pilot dx = x+col
+                pilot dy = y+row
+                if dx >= 0 and dx < dw and dy >= 0 and dy < dh {
+                    pilot cell = dst[dy*dw+dx]
+                    if type_of(cell) != "int" or cell < 0 or cell > 255 { give back -1 }
+                }
+            }
+        }
+        for each cell in src {
+            if type_of(cell) != "int" or cell < 0 or cell > 255 { give back -1 }
+        }
+        if dst.length() != dw*dh or src.length() != sw*sh { give back -1 }
+        for each row in 0..sh {
+            for each col in 0..sw {
+                pilot dx = x+col
+                pilot dy = y+row
+                pilot v = src[row*sw+col]
+                if dx >= 0 and dx < dw and dy >= 0 and dy < dh and v != 0 {
+                    dst[dy*dw+dx] = v
+                    count += 1
+                }
+            }
+        }
+    }
+    give back count
+}

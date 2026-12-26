@@ -1,0 +1,47 @@
+-- A tiny moving Christmas lantern scene. All game state is FreakScript.
+-- Arrows/WASD move; hold Space to brighten the lantern. Escape stops.
+pilot mut pixels = []
+pilot mut palette = [526357, 1517356, 2339875, 14729444, 16757300, 10401962]
+pilot mut px = 20
+pilot mut py = 20
+pilot mut tick = 0
+
+task paint(w, h, x, y, rw, rh, color) {
+    for each yy in y..y+rh {
+        for each xx in x..x+rw {
+            if xx >= 0 and yy >= 0 and xx < w and yy < h {
+                pixels[yy*w+xx] = color
+            }
+        }
+    }
+}
+
+task frame(w, h, dt) {
+    if input::down("escape") { give back false }
+    if pixels.length() == 0 {
+        repeat w*h times { pixels.push(0) }
+        px = math::max(0, math::min(w-4, w/2))
+        py = math::max(0, math::min(h-35, h/2))
+        paint(w,h,0,h-12,w,12,3)
+        for each i in 0..8 {
+            pilot tx = (i*w)/8
+            paint(w,h,tx,h-30,4,18,2)
+            paint(w,h,tx-3,h-25,10,5,2)
+            paint(w,h,tx-5,h-20,14,5,2)
+        }
+    }
+    paint(w,h,px,py,4,5,0)
+    if input::down("left") or input::down("a") { px -= 1 }
+    if input::down("right") or input::down("d") { px += 1 }
+    if input::down("up") or input::down("w") { py -= 1 }
+    if input::down("down") or input::down("s") { py += 1 }
+    px = math::max(0, math::min(w-4, px))
+    py = math::max(0, math::min(h-35, py))
+    tick += dt
+    if input::down("space") or tick%320 < 160 { palette[4] = 16769024 }
+    else { palette[4] = 13664256 }
+    paint(w,h,px,py,4,5,4)
+    paint(w,h,px+1,py+1,2,2,5)
+    gfx::present(pixels, palette)
+    give back true
+}

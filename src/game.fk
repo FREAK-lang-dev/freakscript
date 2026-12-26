@@ -1,0 +1,215 @@
+-- Optional single-VM game host. No platform graphics or audio device dependency.
+-- Only this module owns the script VM while a game is loaded.
+use self::core::{fks_enable_gfx, fks_reset, fks_load, fks_run, fks_call, fks_resume, fks_push_int, fks_host_task, fks_host_modules, fks_grant, fks_set_budget, fks_error, fks_host_name, fks_arg_count, fks_arg_type, fks_arg_word, fks_arg_int, fks_arg_num, fks_arg_bool, fks_arg_indexed_rgba, fks_frame_dimensions_ok, fks_return_nobody, fks_return_int, fks_return_bool, fks_result_type, fks_result_bool, fks_heap_cells, fks_collect}
+use self::audio::{audio_reset, audio_load_wav, audio_play_volume, audio_playing, audio_stop, audio_stop_all, audio_active, audio_mix, audio_sample_rate, audio_frame_bytes, audio_wav_limit}
+
+-- Per-frame work limits, not security isolation. A host call is also bounded
+-- separately so a script cannot consume unbounded work outside VM instructions.
+fixed pilot GAME_STEP_BUDGET = 2000000
+fixed pilot GAME_CELL_BUDGET = 500000
+fixed pilot GAME_DEPTH_BUDGET = 128
+fixed pilot GAME_HOST_CALL_BUDGET = 4096
+-- A pause/debugger stall is not a request for a huge physics step.
+fixed pilot GAME_MAX_DELTA_MS = 250
+
+pilot mut game_active = false
+pilot mut game_why = ""
+pilot mut game_w = 0
+pilot mut game_h = 0
+pilot mut game_scale = 1
+-- Stable logical key names. A platform adapter translates native key events.
+pilot game_keys = ["left", "right", "up", "down", "space", "escape", "enter", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"]
+pilot mut game_held: List<bool> = []
+pilot mut game_audio_names: List<word> = []
+pilot mut game_audio_clips: List<int> = []
+
+task game_key_index(name: word) -> int {
+    for each k in 0..game_keys.length() {
+        if game_keys[k] == name { give back k }
+    }
+    give back 0 - 1
+}
+
+task game_clear_keys() -> void {
+    game_held.clear()
+    repeat game_keys.length() times { game_held.push(false) }
+}
+
+task game_set_key(name: word, down: bool) -> bool {
+    if not game_active { give back false }
+    pilot k = game_key_index(name)
+    if k < 0 { give back false }
+    game_held[k] = down
+    give back true
+}
+
+task game_error() -> word { give back game_why }
+
+-- Only the native host explicitly admits assets. Scripts can name an admitted
+-- asset, but cannot load files or trigger blocking I/O during a frame.
+task game_audio_find(name: word) -> int {
+    for each k in 0..game_audio_names.length() {
+        if game_audio_names[k] == name { give back game_audio_clips[k] }
+    }
+    give back 0
+}
+
+task game_audio_add(name: word, wav: ByteBuffer) -> bool {
+    if not game_active or name == "" or name.byte_length() > 1024 or game_audio_find(name) != 0 { give back false }
+    pilot clip = audio_load_wav(wav)
+    if clip == 0 { give back false }
+    game_audio_names.push(name)
+    game_audio_clips.push(clip)
+    give back true
+}
+
+task game_audio_add_file(name: word, path: word) -> bool {
+    if not game_active or name == "" or name.byte_length() > 1024 or game_audio_find(name) != 0 { give back false }
+    pilot ticket = fs::read_bytes_limit_ticket(path, audio_wav_limit())
+    if not fs::result_ok(ticket) {
+        fs::result_release(ticket)
+        give back false
+    }
+    pilot bytes = fs::result_bytes(ticket)
+    fs::result_release(ticket)
+    pilot admitted = game_audio_add(name, bytes)
+    bytes.release()
+    give back admitted
+}
+
+task game_audio_active() -> bool { give back game_active and audio_active() }
+task game_audio_sample_rate() -> int { give back audio_sample_rate() }
+task game_audio_frame_bytes() -> int { give back audio_frame_bytes() }
+task game_audio_mix(frames: int, out: ByteBuffer) -> bool {
+    if not game_active {
+        out.clear_status()
+        out.clear()
+        give back false
+    }
+    give back audio_mix(frames, out)
+}
+
+-- GC checks live cells during VM execution. At successful host boundaries,
+-- compact only if the allocated arena is over budget, then refuse if the
+-- remaining live capacity still exceeds the limit.
+task game_cell_budget_ok() -> bool {
+    if fks_heap_cells() <= GAME_CELL_BUDGET { give back true }
+    fks_collect()
+    give back fks_heap_cells() <= GAME_CELL_BUDGET
+}
+
+task game_fail(why: word, out: ByteBuffer) -> int {
+    game_active = false
+    audio_stop_all()
+    game_why = why
+    out.clear_status()
+    out.clear()
+    give back 2
+}
+
+task game_load(name: word, source: word, width: int, height: int, scale: int) -> bool {
+    game_active = false
+    audio_reset()
+    game_audio_names.clear()
+    game_audio_clips.clear()
+    game_why = ""
+    if not fks_frame_dimensions_ok(width, height, scale) {
+        game_why = "invalid game framebuffer dimensions or scale"
+        give back false
+    }
+    game_w = width
+    game_h = height
+    game_scale = scale
+    game_clear_keys()
+    fks_reset()
+    fks_enable_gfx()
+    -- This example host grants time only, and refuses module-loading requests.
+    -- The VM is not a security sandbox for hostile scripts.
+    fks_host_modules(true)
+    fks_grant("time")
+    fks_set_budget(GAME_STEP_BUDGET, GAME_CELL_BUDGET, GAME_DEPTH_BUDGET)
+    fks_host_task("gfx", "present", 2)
+    fks_host_task("input", "down", 1)
+    fks_host_task("audio", "play", 3)
+    fks_host_task("audio", "stop", 1)
+    fks_host_task("audio", "playing", 1)
+    if not fks_load(name, source) {
+        game_why = fks_error()
+        give back false
+    }
+    pilot st = fks_run()
+    if st != 0 {
+        if st == 1 { game_why = "host calls are only allowed inside frame()" }
+        else { game_why = fks_error() }
+        give back false
+    }
+    if not game_cell_budget_ok() {
+        game_why = "game exceeds live-cell budget"
+        give back false
+    }
+    game_active = true
+    give back true
+}
+
+-- Advances one frame. 0 = complete RGBA frame, 1 = clean stop, 2 = error.
+-- No partial output survives a failed or stopped frame.
+task game_step(delta_ms: int, out: ByteBuffer) -> int {
+    out.clear_status()
+    out.clear()
+    if not game_active { give back game_fail("no active game", out) }
+    pilot mut delta = delta_ms
+    if delta < 0 { delta = 0 }
+    if delta > GAME_MAX_DELTA_MS { delta = GAME_MAX_DELTA_MS }
+    fks_push_int(game_w)
+    fks_push_int(game_h)
+    fks_push_int(delta)
+    pilot mut st = fks_call("frame", 3)
+    pilot mut presented = false
+    pilot mut calls = 0
+    repeat while st == 1 {
+        calls += 1
+        if calls > GAME_HOST_CALL_BUDGET { give back game_fail("too many host calls in a frame", out) }
+        pilot host = fks_host_name()
+        if host == "gfx::present" {
+            if presented { give back game_fail("present called twice in one frame", out) }
+            if not fks_arg_indexed_rgba(0, 1, game_w, game_h, game_scale, out) {
+                give back game_fail("invalid indexed frame or RGB palette", out)
+            }
+            presented = true
+            fks_return_nobody()
+        } else if host == "input::down" {
+            if fks_arg_count() != 1 or fks_arg_type(0) != "word" { give back game_fail("input::down requires a key name", out) }
+            pilot k = game_key_index(fks_arg_word(0))
+            if k < 0 { give back game_fail("unknown key name", out) }
+            fks_return_bool(game_held[k])
+        } else if host == "audio::play" {
+            if fks_arg_count() != 3 or fks_arg_type(0) != "word" or fks_arg_type(2) != "bool" {
+                give back game_fail("audio::play requires asset, volume and loop", out)
+            }
+            pilot kind = fks_arg_type(1)
+            if kind != "num" and kind != "int" { give back game_fail("audio::play volume must be numeric", out) }
+            pilot clip = game_audio_find(fks_arg_word(0))
+            fks_return_int(audio_play_volume(clip, fks_arg_num(1), fks_arg_bool(2)))
+        } else if host == "audio::stop" or host == "audio::playing" {
+            if fks_arg_count() != 1 or fks_arg_type(0) != "int" { give back game_fail("audio requires a playback handle", out) }
+            pilot handle = fks_arg_int(0)
+            if host == "audio::stop" { fks_return_bool(audio_stop(handle)) }
+            else { fks_return_bool(audio_playing(handle)) }
+        } else {
+            give back game_fail("game host refused " + host, out)
+        }
+        st = fks_resume()
+    }
+    if st != 0 { give back game_fail(fks_error(), out) }
+    if not game_cell_budget_ok() { give back game_fail("game exceeds live-cell budget", out) }
+    if fks_result_type() != "bool" { give back game_fail("frame must return a bool", out) }
+    if not fks_result_bool() {
+        game_active = false
+        audio_stop_all()
+        out.clear_status()
+        out.clear()
+        give back 1
+    }
+    if not presented { give back game_fail("frame returned true without presenting", out) }
+    give back 0
+}

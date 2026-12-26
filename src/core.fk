@@ -7103,6 +7103,8 @@ task def_global(name: word, code: int, arity: int) -> void {
 
 -- the native code of List.push, which method calls run directly
 fixed pilot NAT_LIST_PUSH = 402
+-- Native graphics operations are opt-in and share the VM dispatch table.
+fixed pilot NAT_GFX_BLIT = 1300
 
 task def_method(tag: int, name: word, code: int, arity: int) -> void {
     -- arity counts the receiver
@@ -7289,6 +7291,8 @@ task std_install() -> void {
     -- time
     def_ns(NS_TIME, "now_ms", 900, 0)
     def_ns(NS_TIME, "sleep_ms", 901, 1)
+    def_ns(NS_TIME, "monotonic_ns", 902, 0)
+    def_ns(NS_TIME, "monotonic_ms", 903, 0)
     -- json
     def_ns(NS_JSON, "parse", 1000, 1)
     def_ns(NS_JSON, "stringify", 1001, 1)
@@ -7319,6 +7323,7 @@ task native_dispatch(code: int, a0: int, argc: int) -> void {
     else if code < 900 { nat_math(code) }
     else if code < 1000 { nat_time(code) }
     else if code < 1100 { nat_json(code) }
+    else if code == NAT_GFX_BLIT { nat_gfx_blit() }
     else { nat_io(code) }
 }
 
@@ -8500,7 +8505,120 @@ task nat_time(code: int) -> void {
         if at_i(0) > 0 { time::sleep(at_i(0)) }
         give back
     }
+    if code == 902 {
+        ret_int(time::monotonic_ns())
+        give back
+    }
+    if code == 903 {
+        ret_int(time::monotonic_ns() / 1000000)
+        give back
+    }
     curse("internal: bad native {code}")
+}
+
+-- ── optional native indexed graphics ─────────────────────────────────────
+-- Bounds are shared with the indexed presentation API. A blit operates on
+-- existing VM cells, never allocates a new list, and cannot grow either list.
+-- A transparent index of -1 means opaque; otherwise it is a palette index.
+fixed pilot BLIT_OPAQUE = 0 - 1
+
+task nat_gfx_blit() -> void {
+    if not need_t("gfx::blit", 0, T_LIST, "a destination list") { give back }
+    if not need_t("gfx::blit", 3, T_LIST, "a source list") { give back }
+    for each k in 1..nargc {
+        if k != 3 and not need_t("gfx::blit", k, T_INT, "an int") { give back }
+    }
+    pilot dst = at_i(0)
+    pilot dw = at_i(1)
+    pilot dh = at_i(2)
+    pilot src = at_i(3)
+    pilot sw = at_i(4)
+    pilot sh = at_i(5)
+    pilot x = at_i(6)
+    pilot y = at_i(7)
+    pilot transparent = at_i(8)
+    if dst == src {
+        curse("gfx::blit: destination and source must be distinct lists")
+        give back
+    }
+    if not fks_frame_dimensions_ok(dw, dh, 1) or not fks_frame_dimensions_ok(sw, sh, 1) {
+        curse("gfx::blit: invalid dimensions")
+        give back
+    }
+    pilot dn = dw * dh
+    pilot sn = sw * sh
+    if ob_len(dst) != dn or ob_len(src) != sn {
+        curse("gfx::blit: dimensions must exactly match list lengths")
+        give back
+    }
+    if transparent < BLIT_OPAQUE or transparent >= FRAME_PALETTE_MAX {
+        curse("gfx::blit: invalid transparent index")
+        give back
+    }
+
+    -- Reject fully off-screen rectangles before negating signed positions.
+    -- Inside this interval subtraction, multiplication and clipping are safe,
+    -- even when the caller supplied an extreme signed coordinate.
+    pilot mut sx = 0
+    pilot mut sy = 0
+    pilot mut dx = 0
+    pilot mut dy = 0
+    pilot mut cw = 0
+    pilot mut ch = 0
+    if x < dw and y < dh and x > 0 - sw and y > 0 - sh {
+        if x < 0 { sx = 0 - x } else { dx = x }
+        if y < 0 { sy = 0 - y } else { dy = y }
+        cw = sw - sx
+        ch = sh - sy
+        if cw > dw - dx { cw = dw - dx }
+        if ch > dh - dy { ch = dh - dy }
+    }
+
+    -- Charge each validated cell and candidate copy against the same budget
+    -- as interpreted instructions, before any write. Native operations must
+    -- not circumvent the host's per-run instruction limit.
+    pilot work = sn + 2 * cw * ch
+    if budget_steps > 0 {
+        if steps_left < work {
+            curse("Out of steps: the host's budget ran dry.")
+            give back
+        }
+        steps_left -= work
+    }
+    pilot dp = ob_start(dst)
+    pilot spx = ob_start(src)
+    -- Validate the complete sprite and every destination cell in the clipped
+    -- rectangle before mutation. The unrelated framebuffer is untouched;
+    -- gfx::present separately validates the entire framebuffer.
+    for each row in 0..ch {
+        pilot b = dp + (dy + row) * dw + dx
+        for each col in 0..cw {
+            if ar_t(b + col) != T_INT or ar_i(b + col) < 0 or ar_i(b + col) >= FRAME_PALETTE_MAX {
+                curse("gfx::blit: destination cells must be palette indices (int 0..255)")
+                give back
+            }
+        }
+    }
+    for each k in 0..sn {
+        if ar_t(spx + k) != T_INT or ar_i(spx + k) < 0 or ar_i(spx + k) >= FRAME_PALETTE_MAX {
+            curse("gfx::blit: source cells must be palette indices (int 0..255)")
+            give back
+        }
+    }
+    pilot mut copied = 0
+    for each row in 0..ch {
+        pilot a = spx + (sy + row) * sw + sx
+        pilot b = dp + (dy + row) * dw + dx
+        for each col in 0..cw {
+            pilot v = ar_i(a + col)
+            if v != transparent {
+                -- The destination tag was already verified to be T_INT.
+                ar_i_set(b + col, v)
+                copied += 1
+            }
+        }
+    }
+    ret_int(copied)
 }
 
 -- ── fs, process ──────────────────────────────────────────────────────────
@@ -9177,6 +9295,16 @@ task fks_host_task(ns: word, name: word, arity: int) -> void {
     mt_set(OWN_NS + k, name_id(name), T_NATIVE, n)
 }
 
+-- Install the pure native sprite operation only in a host which requests it.
+-- Registration is independent of the host's gfx::present task.
+task fks_enable_gfx() -> void {
+    ensure_ready()
+    pilot ns = ns_new("gfx", "")
+    if mt_find(OWN_NS + ns, name_id("blit")) < 0 {
+        def_ns(ns, "blit", NAT_GFX_BLIT, 9)
+    }
+}
+
 task fks_host_modules(on: bool) -> void {
     ensure_ready()
     host_modules = on
@@ -9389,6 +9517,69 @@ task fks_arg_bool(i: int) -> bool {
 task fks_arg_json(i: int) -> word {
     pilot q = hc_base + i
     give back json_text(vs_t(q), vs_i(q), vs_f(q), 0)
+}
+
+-- Indexed game frames cross the host boundary without JSON serialization.
+-- RGB entries are 24-bit 0xRRGGBB; output is row-major, opaque RGBA8.
+-- Bound output to 4 MiB (one megapixel) even when scaling. The caller owns
+-- out and may reuse it; malformed arguments never leave a partial image.
+fixed pilot FRAME_MAX_PIXELS = 1048576
+fixed pilot FRAME_MAX_SCALE = 8
+fixed pilot FRAME_PALETTE_MAX = 256
+fixed pilot FRAME_RGB_MAX = 16777215
+fixed pilot FRAME_RGBA_BYTES = 4
+
+task fks_frame_dimensions_ok(width: int, height: int, scale: int) -> bool {
+    if width <= 0 or height <= 0 or scale <= 0 or scale > FRAME_MAX_SCALE { give back false }
+    if width > FRAME_MAX_PIXELS / scale or height > FRAME_MAX_PIXELS / scale { give back false }
+    give back width * scale <= FRAME_MAX_PIXELS / (height * scale)
+}
+
+task fks_arg_indexed_rgba(indexed_arg: int, palette_arg: int, width: int, height: int, scale: int, out: ByteBuffer) -> bool {
+    out.clear_status()
+    out.clear()
+    if vm_status != FKS_HOST { give back false }
+    if indexed_arg < 0 or indexed_arg >= hc_argc or palette_arg < 0 or palette_arg >= hc_argc { give back false }
+    if not fks_frame_dimensions_ok(width, height, scale) { give back false }
+    pilot wide = width * scale
+    pilot tall = height * scale
+    if vs_t(hc_base + indexed_arg) != T_LIST or vs_t(hc_base + palette_arg) != T_LIST { give back false }
+    pilot pixels = vs_i(hc_base + indexed_arg)
+    pilot palette = vs_i(hc_base + palette_arg)
+    pilot count = ob_len(palette)
+    if count < 1 or count > FRAME_PALETTE_MAX or ob_len(pixels) != width * height { give back false }
+    pilot ps = ob_start(palette)
+    pilot xs = ob_start(pixels)
+    for each k in 0..count {
+        if ar_t(ps + k) != T_INT or ar_i(ps + k) < 0 or ar_i(ps + k) > FRAME_RGB_MAX { give back false }
+    }
+    for each k in 0..(width * height) {
+        if ar_t(xs + k) != T_INT or ar_i(xs + k) < 0 or ar_i(xs + k) >= count { give back false }
+    }
+    out.reserve(wide * tall * FRAME_RGBA_BYTES)
+    if out.status() != 0 { give back false }
+    for each y in 0..height {
+        repeat scale times {
+            for each x in 0..width {
+                pilot rgb = ar_i(ps + ar_i(xs + y * width + x))
+                pilot r = (rgb >> 16) & 255
+                pilot g = (rgb >> 8) & 255
+                pilot b = rgb & 255
+                repeat scale times {
+                    out.write_byte(r)
+                    out.write_byte(g)
+                    out.write_byte(b)
+                    out.write_byte(255)
+                }
+            }
+        }
+    }
+    if out.status() != 0 or out.length() != wide * tall * FRAME_RGBA_BYTES {
+        out.clear_status()
+        out.clear()
+        give back false
+    }
+    give back true
 }
 
 task fks_return_int(n: int) -> void { ret_int(n) }

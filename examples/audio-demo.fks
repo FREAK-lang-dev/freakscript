@@ -1,0 +1,29 @@
+-- Launch with two explicitly preloaded WAV paths named drone.wav and hit.wav.
+-- The loop and the stinger coexist, Space retriggers after releasing the key.
+pilot mut pixels = []
+pilot palette = [0, 3789231]
+pilot mut drone = 0
+pilot mut hit = 0
+pilot mut was_space = false
+task frame(w, h, dt) {
+    if input::down("escape") {
+        audio::stop(drone)
+        give back false
+    }
+    if pixels.length() == 0 {
+        repeat w*h times { pixels.push(0) }
+        drone = audio::play("drone.wav", 0.3, true)
+        hit = audio::play("hit.wav", 0.8, false)
+        assert(drone > 0 and hit > 0)
+    }
+    pilot space_down = input::down("space")
+    if space_down and not was_space {
+        if audio::playing(hit) { audio::stop(hit) }
+        hit = audio::play("hit.wav", 0.8, false)
+    }
+    was_space = space_down
+    if audio::playing(hit) { pixels[0] = 1 }
+    else { pixels[0] = 0 }
+    gfx::present(pixels, palette)
+    give back true
+}

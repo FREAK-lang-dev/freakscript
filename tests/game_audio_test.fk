@@ -1,0 +1,29 @@
+use self::game::{game_load, game_step, game_audio_add, game_audio_mix, game_error}
+use std::test::{test_assert}
+
+task main() {
+    pilot a = ByteBuffer::new()
+    -- Minimal RIFF PCM16 stereo, 48 kHz, one sample (0x1234, 0x5678).
+    a.write_word("RIFF")
+    for each v in [40,0,0,0] { a.write_byte(v) }
+    a.write_word("WAVEfmt ")
+    for each v in [16,0,0,0,1,0,2,0,128,187,0,0,0,238,2,0,4,0,16,0] { a.write_byte(v) }
+    a.write_word("data")
+    for each v in [4,0,0,0,52,18,120,86] { a.write_byte(v) }
+    pilot out = ByteBuffer::new()
+    pilot pcm = ByteBuffer::new()
+    pilot source = "pilot mut h = 0\npilot mut n = 0\ntask frame(w,h,dt) \{\n n += 1\n if n == 1 \{\n assert(audio::play(\"not-admitted.wav\", 1, false) == 0)\n h = audio::play(\"beep\", 0.5, true)\n assert(h > 0)\n assert(audio::playing(h))\n \} else \{ assert(audio::stop(h)) assert(not audio::playing(h)) \}\n gfx::present([0], [0])\n give back true\n\}\n"
+    test_assert("game audio load", game_load("game.fks", source, 1, 1, 1))
+    test_assert("explicit asset admission", game_audio_add("beep", a))
+    test_assert("duplicate asset refusal", not game_audio_add("beep", a))
+    test_assert("play from script", game_step(16, out) == 0)
+    test_assert("mixed asset samples", game_audio_mix(2, pcm) and pcm.length() == 8 and pcm.byte_at(0) == 26 and pcm.byte_at(1) == 9 and pcm.byte_at(2) == 60 and pcm.byte_at(3) == 43 and pcm.byte_at(4) == 26)
+    test_assert("stop from script", game_step(16, out) == 0)
+    test_assert("silence after stop", game_audio_mix(2, pcm) and pcm.byte_at(0) == 0 and pcm.byte_at(3) == 0)
+    test_assert("bad host types load", game_load("bad.fks", "task frame(w,h,dt) \{ audio::play(2, 1, true) give back true \}", 1, 1, 1))
+    test_assert("bad host types refused", game_step(16, out) == 2 and game_error().contains("asset"))
+    test_assert("stopped mixer refuses", not game_audio_mix(2, pcm) and pcm.length() == 0)
+    out.release()
+    pcm.release()
+    a.release()
+}
