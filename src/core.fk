@@ -6277,6 +6277,104 @@ task scalar_reduction(target: int) -> void {
     -- At an arithmetic guard miss, pc still names the unchanged loop header.
 }
 
+-- Producer-qualified two-multiply arithmetic expression. No reassociation:
+-- the two multiply results are rounded in the original order, then added or
+-- subtracted. Only num cells are admitted; all mixed/int/user operations run
+-- the original instructions. An active budget uses original dispatch.
+task numgroup_address(x: int) -> int {
+    if x == 0 or (x >= IMM0 and x < LOCAL0) { give back 0 - 1 }
+    pilot mut q = x
+    if x >= LOCAL0 { q = fbase + x - LOCAL0 }
+    if q >= sp or vs_t(q) != T_NUM { give back 0 - 1 }
+    -- IEEE binary64 exponent is bits 52..62 (bias 1023). A deliberately
+    -- conservative magnitude bound |x| < 2^301 proves that three chained
+    -- multiplies/addends (largest actual product has three factors) remain
+    -- finite: < 2^904, below 2^1024. Nonfinite and larger inputs fall back
+    -- so the original NaN sign/payload and overflow semantics stay exact.
+    fixed pilot EXPONENT_MASK = 2047 << 52
+    fixed pilot GROUP_EXPONENT_LIMIT = (1023 + 301) << 52
+    if (vs_i(q) & EXPONENT_MASK) >= GROUP_EXPONENT_LIMIT { give back 0 - 1 }
+    give back q
+}
+task group_a(w: int) -> int { give back (w >> 8) & 262143 }
+task group_b(w: int) -> int { give back (w >> 26) & 262143 }
+task group_c(w: int) -> int { give back (w >> 44) & 262143 }
+task numgroup_try(w: int) -> bool {
+    if budget_steps != 0 { give back false }
+    pilot first_a = numgroup_address(group_a(w))
+    pilot first_b = numgroup_address(group_b(w))
+    if first_a < 0 or first_b < 0 { give back false }
+    pilot two = code(pc)
+    pilot three = code(pc + 1)
+    pilot left = vs_f(first_a) * vs_f(first_b)
+    pilot mut right = 0.0
+    pilot mut first = left
+    if group_a(two) == 0 {
+        -- (a*b)*c +/- d
+        pilot third = numgroup_address(group_b(two))
+        pilot fourth = numgroup_address(group_b(three))
+        if third < 0 or fourth < 0 { give back false }
+        first = left * vs_f(third)
+        right = vs_f(fourth)
+    } else {
+        -- (a*b) +/- (c*d)
+        pilot third = numgroup_address(group_a(two))
+        pilot fourth = numgroup_address(group_b(two))
+        if third < 0 or fourth < 0 { give back false }
+        right = vs_f(third) * vs_f(fourth)
+    }
+    pilot mut out = 0.0
+    if three & 255 == F_ADD { out = first + right } else { out = first - right }
+    pilot mut dest = group_c(three)
+    pc += 2
+    if dest == 0 { dest = sp; sp += 1 }
+    else {
+        if dest >= LOCAL0 { dest = fbase + dest - LOCAL0 }
+        pc += 1
+    }
+    vs_t_set(dest, T_NUM)
+    vs_f_set(dest, out)
+    give back true
+}
+
+-- Walk original instruction boundaries and map only exact emitted arithmetic
+-- words. A branch leader may never be consumed by the grouped instruction.
+task mark_numgroups(from: int) -> void {
+    pilot words = cd.length() - from
+    pilot ops = List::filled(0, words)
+    pilot leaders = List::filled(0, words)
+    pilot n = fz_code.length()
+    pilot mut at = 0
+    repeat while at < n {
+        pilot q = fz_map[at] - from
+        if q >= 0 and q < words {
+            if fz_lead[at] == 1 { leaders[q] = 1 }
+            pilot op = fz_code[at]
+            if op == OP_MUL or op == OP_ADD or op == OP_SUB {
+                pilot packed = F_ADD + op - OP_ADD
+                if cd[from + q] & 255 == packed { ops[q] = packed }
+            }
+        }
+        at += fz_size(at)
+    }
+    pilot mut q = 0
+    repeat while q + 2 < words {
+        if ops[q] == F_MUL and ops[q + 1] == F_MUL and (ops[q + 2] == F_ADD or ops[q + 2] == F_SUB) and leaders[q + 1] == 0 and leaders[q + 2] == 0 {
+            pilot one = cd[from + q]
+            pilot two = cd[from + q + 1]
+            pilot three = cd[from + q + 2]
+            if group_a(one) != 0 and group_b(one) != 0 and group_c(one) == 0 and group_c(two) == 0 and group_b(two) != 0 and group_a(three) == 0 {
+                if (group_a(two) == 0 and group_b(three) != 0) or (group_a(two) != 0 and group_b(three) == 0) {
+                    cd[from + q] = (one & (0 - 256)) | F_NUMGROUP
+                    q += 3
+                    continue
+                }
+            }
+        }
+        q += 1
+    }
+}
+
 -- The VM: packed instructions here, plain ones in run_plain.
 task vm_loop() -> int {
     -- Snapshot immutable VM constants once; FREAK 0.16.1 cannot always fold
@@ -6333,7 +6431,11 @@ task vm_loop() -> int {
             run_plain(w)
             continue
         }
-        pilot op = w & 255
+        pilot mut op = w & 255
+        if op == F_NUMGROUP {
+            if numgroup_try(w) { continue }
+            op = F_MUL
+        }
         if op >= vm_f_jump {
             -- one operand, from bit 8
             if op == F_REDUCTION_BACKEDGE {
@@ -7022,6 +7124,8 @@ fixed pilot F_NEW = 136
 -- Backwards edge of a producer-qualified scalar reduction; target encoding
 -- is identical to F_JUMP, so its original bytecode always remains available.
 fixed pilot F_REDUCTION_BACKEDGE = 137
+-- Group marker replaces only the first multiply opcode; originals remain.
+fixed pilot F_NUMGROUP = 138
 -- a is the iterable, b the hidden position; a F_JUMP_IF_FALSE follows
 fixed pilot F_ITER = 129
 
@@ -7263,6 +7367,7 @@ task fuse_unit(from: int, first_proto: int) -> void {
         if reduction_shape(w >> 8, q) { cd[q] = F_REDUCTION_BACKEDGE | ((w >> 8) << 8) }
     }
     for each q in fz_fill_sites { fz_mark_fill(q, from) }
+    mark_numgroups(from)
     code_sync()
     -- no frame can push more than the unit has code for
     if n > stack_need { stack_need = n }
