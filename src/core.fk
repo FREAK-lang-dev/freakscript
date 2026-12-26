@@ -224,24 +224,30 @@ task st_hash(id: int) -> int { give back ffi::read_i64(st_record(id) + STR_HASH_
 task st_hash_set(id: int, hash: int) -> void { ffi::write_i64(st_record(id) + STR_HASH_OFFSET, hash) }
 task st_data(id: int) -> int { give back st_record(id) + STR_DATA_OFFSET }
 
-task str_alloc() -> int {
+task str_reserve(need: int) -> void {
+    if need <= st_room { give back }
+    pilot mut room = st_room * 2
+    if room < 1024 { room = 1024 }
+    if room < need { room = need }
+    if room > INT_MAX / (1 << STR_RECORD_SHIFT) { panic("FreakScript word pool is too large") }
+    st_m = block_grow(st_m, st_count << STR_RECORD_SHIFT, room << STR_RECORD_SHIFT)
+    st_room = room
+}
+
+task str_alloc_hash(hash: int) -> int {
     pilot mut id = st_free
     if id >= 0 {
         st_free = st_hash(id)
     } else {
         id = st_count
-        if id >= st_room {
-            pilot mut room = st_room * 2
-            if room < 1024 { room = 1024 }
-            if room > INT_MAX / (1 << STR_RECORD_SHIFT) { panic("FreakScript word pool is too large") }
-            st_m = block_grow(st_m, id << STR_RECORD_SHIFT, room << STR_RECORD_SHIFT)
-            st_room = room
-        }
+        str_reserve(id + 1)
         st_count += 1
     }
-    st_hash_set(id, 0 - 1)
+    st_hash_set(id, hash)
     give back id
 }
+
+task str_alloc() -> int { give back str_alloc_hash(0 - 1) }
 
 -- 'source' is independent scratch memory, not a pointer into st_m; growth
 -- can move the word pool. Caller proves len in [0, STR_INLINE_MAX].
@@ -251,6 +257,16 @@ task str_new_inline(source: int, len: int) -> int {
     pilot dst = st_data(id)
     if len > 0 { memcpy(dst, source, len) }
     ffi::write_u8(dst + len, 0)
+    give back id
+}
+
+-- As above, but a precomputed table hash accompanies the exact scratch
+-- bytes. This is used only while publishing a producer-qualified map key.
+task str_new_inline_hashed(source: int, len: int, hash: int) -> int {
+    pilot id = str_alloc_hash(hash)
+    pilot record = st_record(id)
+    ffi::write_i64(record, STR_INLINE | (len << STR_LEN_SHIFT))
+    memcpy(record + STR_DATA_OFFSET, source, len + 1)
     give back id
 }
 
@@ -5353,6 +5369,25 @@ pilot mut render_short_buf = ffi::alloc(STR_INLINE_BYTES)
 fixed pilot STR_DECIMAL_MAX = 20
 pilot mut render_digits_buf = ffi::alloc(STR_DECIMAL_MAX)
 
+-- Renders exact signed decimal into the right edge of render_digits_buf.
+-- Keeping magnitude nonpositive handles INT_MIN without overflow.
+task render_short_digits(v: int) -> int {
+    pilot mut x = v
+    if x > 0 { x = 0 - x }
+    pilot mut pos = STR_DECIMAL_MAX
+    repeat while true {
+        pos -= 1
+        ffi::write_u8(render_digits_buf + pos, 48 - (x % 10))
+        x = x / 10
+        if x == 0 { break }
+    }
+    if v < 0 {
+        pos -= 1
+        ffi::write_u8(render_digits_buf + pos, 45)
+    }
+    give back pos
+}
+
 task render_short_interpolation(n: int) -> int {
     pilot mut total = 0
     pilot first = sp - n
@@ -5368,22 +5403,7 @@ task render_short_interpolation(n: int) -> int {
             if len > 0 { memcpy(render_short_buf + total, st_data(id), len) }
             total += len
         } else if tag == T_INT {
-            -- Keep the decimal magnitude nonpositive: INT_MIN has no
-            -- positive signed counterpart. The emitted digits are exact.
-            pilot v = vs_i(q)
-            pilot mut x = v
-            if x > 0 { x = 0 - x }
-            pilot mut pos = STR_DECIMAL_MAX
-            repeat while true {
-                pos -= 1
-                ffi::write_u8(render_digits_buf + pos, 48 - (x % 10))
-                x = x / 10
-                if x == 0 { break }
-            }
-            if v < 0 {
-                pos -= 1
-                ffi::write_u8(render_digits_buf + pos, 45)
-            }
+            pilot pos = render_short_digits(vs_i(q))
             pilot len = STR_DECIMAL_MAX - pos
             if len > STR_INLINE_MAX - total { give back 0 - 1 }
             memcpy(render_short_buf + total, render_digits_buf + pos, len)
@@ -6277,6 +6297,189 @@ task scalar_reduction(target: int) -> void {
     -- At an arithmetic guard miss, pc still names the unchanged loop header.
 }
 
+-- A counted range loop whose only work is a native-method invocation and
+-- discarded result, with a copied per-iteration binding. Two producer shapes:
+-- push(receiver, direct value), or push(receiver), index OP invariant,
+-- with an ordinary one-argument invoke, both stack drops, and OP_INC_LOCAL.
+-- We do not infer native LIST_PUSH from the method name.
+task list_append_shape(target: int, back: int) -> bool {
+    pilot width = back - target
+    if width != 13 and width != 14 { give back false }
+    pilot header = cd[target]
+    pilot op = header & 255
+    if (op != F_LOOP_LT and op != F_LOOP_LE) or packed_c(header) != 0 { give back false }
+    pilot index = packed_a(header)
+    pilot bound = packed_b(header)
+    if index < LOCAL0 or bound < LOCAL0 or index == bound { give back false }
+    if cd[target + 1] != (F_JUMP_IF_FALSE | ((back + 1) << 8)) { give back false }
+    if cd[target + 2] != (F_PUSH | (index << 8)) { give back false }
+    pilot first = cd[target + 3]
+    if packed_c(first) != 0 or not scalar_direct_operand(packed_a(first)) { give back false }
+    if width == 13 {
+        if first & 255 != F_PUSH2 or not scalar_direct_operand(packed_b(first)) { give back false }
+    } else {
+        if first & 255 != F_PUSH or packed_b(first) != 0 { give back false }
+        pilot expr = cd[target + 4]
+        pilot eop = expr & 255
+        if (eop != F_ADD and eop != F_SUB and eop != F_MUL) or packed_c(expr) != 0 or not scalar_direct_operand(packed_a(expr)) or not scalar_direct_operand(packed_b(expr)) { give back false }
+    }
+    pilot invoke = cd[back - 9]
+    if invoke & 255 != F_INVOKE or packed_a(invoke) != 1 or packed_c(invoke) != 0 { give back false }
+    if cd[back - 8] != 0 or cd[back - 7] != 0 { give back false }
+    if cd[back - 6] != (F_POPN | (1 << 8)) or cd[back - 5] != (F_POPN | (1 << 8)) { give back false }
+    if cd[back - 4] != OP_INC_LOCAL or cd[back - 3] != index - LOCAL0 or cd[back - 1] != back + 1 { give back false }
+    give back true
+}
+
+-- A normal iteration has already run at this site. Batch only spare capacity
+-- under the exact current method-cache identity: no allocation or GC can
+-- happen inside the chunk. At each growth boundary the ordinary body does
+-- the append and observes its original safepoints and accounting.
+task list_append_chunk(target: int, back: int) -> void {
+    if budget_steps != 0 or budget_cells != 0 or gc_wanted or vm_status != ST_RUN { give back }
+    pilot header = code(target)
+    pilot iq = reduction_address(packed_a(header))
+    pilot bq = reduction_address(packed_b(header))
+    if iq >= sp or bq >= sp or iq == bq or vs_t(iq) != T_INT or vs_t(bq) != T_INT { give back }
+    pilot first = vs_i(iq)
+    pilot mut limit = vs_i(bq)
+    -- Conservative signed 31-bit lane, also proves affine multiplication
+    -- fits the original checked integer fast path at every position.
+    fixed pilot AFFINE_BOUND = 2147483648
+    if first <= 0 - AFFINE_BOUND or first >= AFFINE_BOUND or limit <= 0 - AFFINE_BOUND or limit >= AFFINE_BOUND { give back }
+    if header & 255 == F_LOOP_LT { limit -= 1 }
+    if first > limit { give back }
+    pilot mut step = 1
+    pilot stride = code(back - 2)
+    if stride >= 0 {
+        pilot sq = fbase + stride
+        if sq >= sp or sq == iq or vs_t(sq) != T_INT { give back }
+        step = vs_i(sq)
+    }
+    if step <= 0 or step >= AFFINE_BOUND { give back }
+    pilot count = (limit - first) / step + 1
+    pilot push = code(target + 3)
+    pilot receiver = packed_a(push)
+    if receiver >= IMM0 and receiver < LOCAL0 { give back }
+    pilot rq = reduction_address(receiver)
+    if rq >= sp or rq == iq or vs_t(rq) != T_LIST { give back }
+    pilot id = vs_i(rq)
+    -- invoke_cached's LIST_PUSH admission: version, receiver tag, native code.
+    pilot key = (mt_version << 32) | T_LIST
+    if code(back - 8) != key { give back }
+    pilot found = code(back - 7)
+    if found & 3 != 2 or (found >> 2) < 0 or (found >> 2) >= nt_code.length() or nt_code[found >> 2] != NAT_LIST_PUSH { give back }
+    pilot len = ob_len(id)
+    pilot room = ob_cap(id) - len
+    pilot mut take = count
+    if room < take { take = room }
+    if take < 2 { give back }
+    pilot mut tag = T_INT
+    pilot mut payload = 0
+    pilot mut operation = 0
+    pilot mut rhs = 0
+    if back - target == 13 {
+        pilot src = packed_b(push)
+        if src >= IMM0 and src < LOCAL0 { payload = src - IMM_ZERO }
+        else {
+            pilot vq = reduction_address(src)
+            if vq == sp or vq == iq { operation = F_PUSH }
+            else {
+                if vq >= sp { give back }
+                tag = vs_t(vq)
+                if tag == T_UNDEF { give back }
+                payload = vs_i(vq)
+            }
+        }
+    } else {
+        pilot expression = code(target + 4)
+        pilot a = packed_a(expression)
+        pilot b = packed_b(expression)
+        -- The left operand is the copied iteration local, or its hidden
+        -- source; the right operand is an invariant int.
+        if a >= IMM0 and a < LOCAL0 { give back }
+        pilot aq = reduction_address(a)
+        if aq != sp and aq != iq { give back }
+        if not (b >= IMM0 and b < LOCAL0) {
+            pilot bslot = reduction_address(b)
+            if bslot >= sp or bslot == iq { give back }
+        }
+        if not reduction_is_int(b) { give back }
+        rhs = reduction_int(b)
+        if rhs <= 0 - AFFINE_BOUND or rhs >= AFFINE_BOUND { give back }
+        operation = expression & 255
+    }
+    pilot start = ob_start(id) + len
+    pilot mut pos = first
+    for each q in 0..take {
+        pilot mut value = payload
+        if operation == F_PUSH { value = pos }
+        else if operation == F_ADD { value = pos + rhs }
+        else if operation == F_SUB { value = pos - rhs }
+        else if operation == F_MUL { value = pos * rhs }
+        ar_t_set(start + q, tag)
+        ar_i_set(start + q, value)
+        pos += step
+    }
+    ob_len_set(id, len + take)
+    vs_i_set(iq, pos)
+    if take == count { pc = code(target + 1) >> 8 }
+    -- Otherwise pc remains at the original loop test; the next ordinary
+    -- push grows the arena exactly when it did before.
+}
+
+-- A list traversal reduction into an existing integer binding. The F_ITER
+-- pushes one element, the F_ADD incorporates it with a named accumulator,
+-- then the slow-path MOVE follower and element drop remain in place.
+task list_sum_shape(target: int, back: int) -> bool {
+    if back - target != 5 { give back false }
+    pilot iter = cd[target]
+    if iter & 255 != F_ITER or packed_c(iter) != 0 { give back false }
+    pilot receiver = packed_a(iter)
+    pilot index = packed_b(iter)
+    if receiver < LOCAL0 or index < LOCAL0 or receiver == index { give back false }
+    if cd[target + 1] != (F_JUMP_IF_FALSE | ((back + 1) << 8)) { give back false }
+    pilot add = cd[target + 2]
+    pilot acc = packed_a(add)
+    pilot elem = packed_b(add)
+    if add & 255 != F_ADD or not scalar_writable_operand(acc) or packed_c(add) != acc or elem < LOCAL0 or acc == receiver or acc == index or acc == elem { give back false }
+    if cd[target + 3] != (F_MOVE | (acc << 44)) or cd[target + 4] != (F_POPN | (1 << 8)) { give back false }
+    give back true
+}
+
+-- Only int cells can join the native loop. A mixed element or overflow
+-- side-exits *before* that iteration, committing all completed additions
+-- so the original VM does the widening/check, dispatch or diagnostic.
+task list_sum_chunk(target: int) -> void {
+    if budget_steps != 0 or budget_cells != 0 or gc_wanted or vm_status != ST_RUN { give back }
+    pilot iter = code(target)
+    pilot rq = reduction_address(packed_a(iter))
+    pilot iq = reduction_address(packed_b(iter))
+    pilot add = code(target + 2)
+    pilot aq = reduction_address(packed_a(add))
+    if rq >= sp or iq >= sp or aq >= sp or rq == iq or rq == aq or iq == aq or reduction_address(packed_b(add)) != sp { give back }
+    if vs_t(rq) != T_LIST or vs_t(iq) != T_INT or vs_t(aq) != T_INT { give back }
+    pilot id = vs_i(rq)
+    pilot start = ob_start(id)
+    pilot len = ob_len(id)
+    pilot mut i = vs_i(iq)
+    if i < 0 or i > len { give back }
+    pilot mut sum = vs_i(aq)
+    pilot lo = INT_MIN
+    pilot hi = INT_MAX
+    repeat while i < len {
+        pilot cell = start + i
+        if ar_t(cell) != T_INT { break }
+        pilot value = ar_i(cell)
+        if not ((value >= 0 and sum <= hi - value) or (value < 0 and sum >= lo - value)) { break }
+        sum += value
+        i += 1
+    }
+    vs_i_set(iq, i)
+    vs_i_set(aq, sum)
+    if i == len { pc = code(target + 1) >> 8 }
+}
+
 -- Producer-qualified two-multiply arithmetic expression. No reassociation:
 -- the two multiply results are rounded in the original order, then added or
 -- subtracted. Only num cells are admitted; all mixed/int/user operations run
@@ -6375,6 +6578,148 @@ task mark_numgroups(from: int) -> void {
     }
 }
 
+-- One guarded native operation for a producer-qualified counted map fill.
+-- All original bytecode is retained; no mutation before every guard passes.
+task map_range_slot(operand: int) -> int {
+    if operand == 0 or (operand >= IMM0 and operand < LOCAL0) { give back 0 - 1 }
+    pilot q = reduction_address(operand)
+    if q < 0 or q >= vs_len or (operand >= LOCAL0 and q >= sp) { give back 0 - 1 }
+    give back q
+}
+
+task map_range_inline_word(operand: int) -> int {
+    pilot q = map_range_slot(operand)
+    if q < 0 or vs_t(q) != T_WORD { give back 0 - 1 }
+    pilot id = vs_i(q)
+    if (st_live_flags(id) & STR_INLINE) == 0 { give back 0 - 1 }
+    give back id
+}
+
+-- A range below this size uses normal dispatch; amortize plan guards and
+-- one-time reserve work across several iterations, not a particular script.
+fixed pilot MAP_RANGE_MIN_ITERATIONS = 16
+
+task map_range_try(w: int) -> bool {
+    if budget_steps != 0 or budget_cells != 0 or gc_wanted { give back false }
+    pilot plan = (w >> 44) & (OPERAND_END - 1)
+    pilot ind = packed_a(w)
+    pilot bound = packed_b(w)
+    pilot user = ind + 3
+    if fbase + user - LOCAL0 != sp { give back false }
+    if not reduction_is_int(ind) or not reduction_is_int(bound) or not reduction_is_int(ind + 2) { give back false }
+    pilot counter = reduction_address(ind)
+    pilot start = vs_i(counter)
+    pilot end = reduction_int(bound)
+    pilot step = reduction_int(ind + 2)
+    if step <= 0 or start > end { give back false }
+    pilot inclusive = (w & 255) == F_LOOP_LE
+    if not inclusive and start == end { give back false }
+    -- Avoid overflowing distance, count, last index, and the final hidden
+    -- counter update; the ordinary path handles all extreme range cases.
+    if start < 0 and end > INT_MAX + start { give back false }
+    pilot distance = end - start
+    pilot mut ordinal = distance / step
+    if not inclusive { ordinal = (distance - 1) / step }
+    -- Bound speculative reservation to the existing GC work quantum.
+    if ordinal >= gc_threshold { give back false }
+    pilot count = ordinal + 1
+    if count < MAP_RANGE_MIN_ITERATIONS or count > INT_MAX / 8 { give back false }
+    if count > INT_MAX / (1 << STR_RECORD_SHIFT) - st_count { give back false }
+    pilot last = start + ordinal * step
+    if last > INT_MAX - step { give back false }
+
+    pilot obj = map_range_slot(mr_receiver[plan])
+    if obj < 0 or vs_t(obj) != T_MAP { give back false }
+    pilot id = vs_i(obj)
+    if ob_len(id) != 0 or ob_c(id) != 0 { give back false }
+
+    pilot prefix = mr_prefix[plan]
+    pilot suffix = mr_suffix[plan]
+    pilot mut pre = 0 - 1
+    pilot mut suf = 0 - 1
+    pilot mut prelen = 0
+    pilot mut suflen = 0
+    if prefix != 0 {
+        pre = map_range_inline_word(prefix)
+        if pre < 0 { give back false }
+        prelen = st_flags(pre) >> STR_LEN_SHIFT
+    }
+    if suffix != 0 {
+        suf = map_range_inline_word(suffix)
+        if suf < 0 { give back false }
+        suflen = st_flags(suf) >> STR_LEN_SHIFT
+    }
+    pilot capacity = STR_INLINE_MAX - prelen - suflen
+    if STR_DECIMAL_MAX - render_short_digits(start) > capacity or STR_DECIMAL_MAX - render_short_digits(last) > capacity { give back false }
+
+    pilot value = mr_value[plan]
+    pilot varying = value == user
+    pilot mut value_tag = T_INT
+    pilot mut value_bits = start
+    if not varying {
+        if value >= IMM0 and value < LOCAL0 {
+            value_bits = value - IMM_ZERO
+        } else {
+            pilot q = map_range_slot(value)
+            if q < 0 { give back false }
+            value_tag = vs_t(q)
+            if value_tag == T_UNDEF { give back false }
+            value_bits = vs_i(q)
+        }
+    }
+
+    -- No script operations below can fail with a curse: decimal rendering
+    -- is injective on the guarded positive-step range, invariant affixes
+    -- are NUL-free, the destination is empty, the RHS is already resolved.
+    -- Reserve once under the original unbudgeted allocation policy. If
+    -- reserve requests GC, honor it before borrowing any raw arena storage.
+    if count * 2 > ob_cap(id) or count * 2 > ob_b(id) {
+        map_rebuild(id, count)
+    }
+    if gc_wanted { gc_collect() }
+    str_reserve(st_count + count)
+
+    -- Rendering uses the same decimal bytes as the ordinary inline path.
+    -- Prefix is stable, and the suffix and digits vary only in position.
+    if prelen > 0 { memcpy(render_short_buf, st_data(pre), prelen) }
+    pilot prehash = str_inline_hash(render_short_buf, prelen)
+    pilot index = ob_a(id)
+    pilot mask = ob_b(id) - 1
+    pilot entries = ob_start(id)
+    pilot mut current = start
+    for each n in 0..count {
+        pilot pos = render_short_digits(current)
+        pilot digits = STR_DECIMAL_MAX - pos
+        memcpy(render_short_buf + prelen, render_digits_buf + pos, digits)
+        if suflen > 0 { memcpy(render_short_buf + prelen + digits, st_data(suf), suflen) }
+        pilot len = prelen + digits + suflen
+        ffi::write_u8(render_short_buf + len, 0)
+        pilot mut hash = prehash
+        for each j in prelen..len {
+            hash = ((hash ^ ffi::read_u8(render_short_buf + j)) * STR_HASH_LOW_PRIME) & STR_HASH_LOW_MASK
+        }
+        pilot key = str_new_inline_hashed(render_short_buf, len, hash)
+        pilot mut spot = hash & mask
+        -- The empty-map + injectivity proof establishes that no prior
+        -- entry can be equal, but collisions still probe to an empty slot.
+        repeat while ar_i(index + spot) != 0 { spot = (spot + 1) & mask }
+        pilot entry = entries + n * 2
+        ar_t_set(entry, T_WORD)
+        ar_i_set(entry, key)
+        ar_t_set(entry + 1, value_tag)
+        if varying { value_bits = current }
+        ar_i_set(entry + 1, value_bits)
+        ar_t_set(index + spot, hash)
+        ar_i_set(index + spot, n + 1)
+        current += step
+    }
+    ob_len_set(id, count)
+    ob_c_set(id, count)
+    vs_i_set(counter, current)
+    pc = mr_exit[plan]
+    give back true
+}
+
 -- The VM: packed instructions here, plain ones in run_plain.
 task vm_loop() -> int {
     -- Snapshot immutable VM constants once; FREAK 0.16.1 cannot always fold
@@ -6385,11 +6730,14 @@ task vm_loop() -> int {
     pilot vm_f_first = F_FIRST
     pilot vm_f_get_field = F_GET_FIELD
     pilot vm_f_index_condition = F_INDEX_CONDITION
+    pilot vm_f_map_range = F_MAP_RANGE
     pilot vm_f_set_index_fill = F_SET_INDEX_FILL
     pilot vm_f_invoke = F_INVOKE
     pilot vm_f_jump = F_JUMP
     pilot vm_f_jump_if_false = F_JUMP_IF_FALSE
     pilot vm_f_jump_if_true = F_JUMP_IF_TRUE
+    pilot vm_f_list_append = F_LIST_APPEND_BACKEDGE
+    pilot vm_f_list_sum = F_LIST_SUM_BACKEDGE
     pilot vm_f_loop_lt = F_LOOP_LT
     pilot vm_f_new = F_NEW
     pilot vm_f_popn = F_POPN
@@ -6463,6 +6811,17 @@ task vm_loop() -> int {
             }
             if op == vm_f_new {
                 new_fused(w)
+                continue
+            }
+            if op == vm_f_list_append {
+                pilot back = pc - 1
+                pc = w >> 8
+                list_append_chunk(pc, back)
+                continue
+            }
+            if op == vm_f_list_sum {
+                pc = w >> 8
+                list_sum_chunk(pc)
                 continue
             }
             pilot q = sp - 1
@@ -6946,6 +7305,7 @@ task vm_loop() -> int {
             }
             125 -> {
                 -- F_LOOP_LT
+                if (w & vm_f_map_range) != 0 and map_range_try(w) { continue }
                 if ta == vm_t_int and tb == vm_t_int {
                     if xa < xb { pc += 1 } else { pc = code(pc) >> 8 }
                 } else {
@@ -6954,6 +7314,7 @@ task vm_loop() -> int {
             }
             126 -> {
                 -- F_LOOP_LE
+                if (w & vm_f_map_range) != 0 and map_range_try(w) { continue }
                 if ta == vm_t_int and tb == vm_t_int {
                     if xa <= xb { pc += 1 } else { pc = code(pc) >> 8 }
                 } else {
@@ -7102,6 +7463,9 @@ fixed pilot F_SET_INDEX = 118
 -- Bit 62 on F_SET_INDEX marks an admitted strided fill loop. Its ordinary
 -- instructions remain in place for budgeted runs and all guard failures.
 fixed pilot F_SET_INDEX_FILL = 4611686018427387904
+-- Bit 62 on a counted-loop comparison marks a native map range plan.
+-- Bits 44..61 name its immutable producer-generated metadata.
+fixed pilot F_MAP_RANGE = 4611686018427387904
 fixed pilot F_GET_FIELD = 119
 fixed pilot F_SET_FIELD = 120
 fixed pilot F_PUSH = 121
@@ -7126,6 +7490,9 @@ fixed pilot F_NEW = 136
 fixed pilot F_REDUCTION_BACKEDGE = 137
 -- Group marker replaces only the first multiply opcode; originals remain.
 fixed pilot F_NUMGROUP = 138
+-- The original jump target is unchanged; only the back-edge opcode is marked.
+fixed pilot F_LIST_APPEND_BACKEDGE = 139
+fixed pilot F_LIST_SUM_BACKEDGE = 140
 -- a is the iterable, b the hidden position; a F_JUMP_IF_FALSE follows
 fixed pilot F_ITER = 129
 
@@ -7153,6 +7520,11 @@ pilot mut fz_pat: List<int> = []
 pilot mut fz_fix: List<int> = []
 pilot mut fz_to: List<int> = []
 pilot mut fz_fill_sites: List<int> = []
+pilot mut mr_receiver: List<int> = []
+pilot mut mr_prefix: List<int> = []
+pilot mut mr_suffix: List<int> = []
+pilot mut mr_value: List<int> = []
+pilot mut mr_exit: List<int> = []
 
 -- how many ints the plain instruction at `at` takes
 task fz_size(at: int) -> int {
@@ -7301,6 +7673,75 @@ task fz_mark_fill(at: int, from: int) -> void {
     cd[at] = store | F_SET_INDEX_FILL
 }
 
+-- A native map range is admitted only from a producer-recorded backwards
+-- edge. Its whole body is direct pushes, one interpolation containing the
+-- range's user binding exactly once, one direct indexed store, and the
+-- compiler's normal local cleanup/increment. Prefix/suffix may be any
+-- invariant word operands; the actual destination/type/lengths are guarded.
+task fz_mark_map_range(top: int, back: int) -> void {
+    if top < 0 or back <= top + 8 or back >= cd.length() { give back }
+    if cd[back] != (F_JUMP | (top << 8)) { give back }
+    pilot header = cd[top]
+    pilot op = header & 255
+    if op != F_LOOP_LT and op != F_LOOP_LE { give back }
+    if header >> 44 != 0 { give back }
+    pilot ind = packed_a(header)
+    pilot bound = packed_b(header)
+    -- for_each declares hidden start, end, and step consecutively, then
+    -- pushes its user binding as the next local in the body.
+    if ind < LOCAL0 or bound != ind + 1 or ind + 3 >= OPERAND_END { give back }
+    pilot user = ind + 3
+    pilot jump = cd[top + 1]
+    if (jump & 255) != F_JUMP_IF_FALSE or jump >> 8 != back + 1 { give back }
+    if cd[top + 2] != (F_PUSH | (ind << 8)) { give back }
+
+    pilot mut at = top + 3
+    pilot args: List<int> = []
+    repeat while at < back and args.length() < 5 {
+        pilot push = cd[at]
+        pilot which = push & 255
+        if which != F_PUSH and which != F_PUSH2 { break }
+        if push >> 44 != 0 or packed_a(push) == 0 { give back }
+        args.push(packed_a(push))
+        if which == F_PUSH2 {
+            if packed_b(push) == 0 { give back }
+            args.push(packed_b(push))
+        } else if packed_b(push) != 0 { give back }
+        at += 1
+    }
+    if at + 8 != back or args.length() < 2 or args.length() > 4 { give back }
+    if cd[at] != OP_INTERP or cd[at + 1] != args.length() - 1 { give back }
+    pilot receiver = args[0]
+    if receiver == user or receiver == ind or receiver == bound or receiver == ind + 2 { give back }
+    pilot mut where = 0 - 1
+    for each k in 1..args.length() {
+        pilot arg = args[k]
+        if arg == user {
+            if where >= 0 { give back }
+            where = k
+        } else if arg == ind or arg == bound or arg == ind + 2 { give back }
+    }
+    if where < 0 or where > 2 or args.length() - where > 2 { give back }
+    pilot mut prefix = 0
+    pilot mut suffix = 0
+    if where > 1 { prefix = args[where - 1] }
+    if where + 1 < args.length() { suffix = args[where + 1] }
+    pilot store = cd[at + 2]
+    if store & 255 != F_SET_INDEX or packed_a(store) != 0 or packed_b(store) != 0 or store >> 44 >= OPERAND_END or store >> 44 == 0 { give back }
+    pilot value = store >> 44
+    if value == ind or value == bound or value == ind + 2 { give back }
+    if cd[at + 3] != (F_POPN | (1 << 8)) or cd[at + 4] != OP_INC_LOCAL { give back }
+    if cd[at + 5] != ind - LOCAL0 or cd[at + 6] != ind + 2 - LOCAL0 or cd[at + 7] != back + 1 { give back }
+    pilot plan = mr_receiver.length()
+    if plan >= OPERAND_END { give back }
+    mr_receiver.push(receiver)
+    mr_prefix.push(prefix)
+    mr_suffix.push(suffix)
+    mr_value.push(value)
+    mr_exit.push(back + 1)
+    cd[top] = header | (plan << 44) | F_MAP_RANGE
+}
+
 -- Fuses the plain code from `from` to the end of cd. Tasks compiled in it are
 -- the protos from first_proto on.
 task fuse_unit(from: int, first_proto: int) -> void {
@@ -7364,7 +7805,11 @@ task fuse_unit(from: int, first_proto: int) -> void {
     for each f in 0..backedges.length() {
         pilot q = backedges[f]
         pilot w = cd[q]
-        if reduction_shape(w >> 8, q) { cd[q] = F_REDUCTION_BACKEDGE | ((w >> 8) << 8) }
+        pilot target = w >> 8
+        if reduction_shape(target, q) { cd[q] = F_REDUCTION_BACKEDGE | (target << 8) }
+        else if list_append_shape(target, q) { cd[q] = F_LIST_APPEND_BACKEDGE | (target << 8) }
+        else if list_sum_shape(target, q) { cd[q] = F_LIST_SUM_BACKEDGE | (target << 8) }
+        else { fz_mark_map_range(target, q) }
     }
     for each q in fz_fill_sites { fz_mark_fill(q, from) }
     mark_numgroups(from)
@@ -10312,6 +10757,11 @@ task fks_reset_state() -> void {
     st_room = 0
     st_count = 0
     st_free = 0 - 1
+    mr_receiver.clear()
+    mr_prefix.clear()
+    mr_suffix.clear()
+    mr_value.clear()
+    mr_exit.clear()
     ob_count = 0
     ob_free = 0 - 1
     ob_live = 0

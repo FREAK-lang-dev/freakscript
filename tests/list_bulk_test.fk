@@ -1,0 +1,41 @@
+use self::core::{fks_reset, fks_load, fks_run, fks_call, fks_set_budget, fks_global_json, fks_heap_cells, fks_collect, fks_live_objects, fks_error, fks_error_line, fks_error_source_line}
+use std::test::{test_assert}
+
+task initialize() -> void {
+    fks_reset()
+    pilot code = "pilot cells = []\npilot mut total = 0\ntask append() \{\n    for each i in 0..12 \{ cells.push(i * 2) \}\n\}\ntask sum_cells() \{\n    for each v in [1, 2, 3, 4, 5, 6] \{ total += v \}\n\}\ntask big() \{\n    for each i in 0..200000 \{ cells.push(true) \}\n\}\n"
+    test_assert("bulk fixture loads", fks_load("bulk.fks", code))
+    test_assert("bulk fixture initializes", fks_run() == 0)
+}
+task main() {
+    -- Explicit budgeted execution retains original instruction cadence. The
+    -- independent reference run records each interrupted observable state.
+    for each n in 1..120 {
+        initialize()
+        fks_set_budget(n, 0, 0)
+        pilot status = fks_call("append", 0)
+        if status == 2 { test_assert("append budget exhaustion", fks_error().starts_with("Out of steps")) }
+        else { test_assert("append completes correctly", status == 0 and fks_global_json("cells") == "[0,2,4,6,8,10,12,14,16,18,20,22]") }
+        say "append {n}: {status}: " + fks_global_json("cells") + ": " + fks_heap_cells().to_word() + ": " + fks_error() + ": " + fks_error_line().to_word() + ": " + fks_error_source_line()
+    }
+    for each n in 1..45 {
+        initialize()
+        fks_set_budget(n, 0, 0)
+        pilot status = fks_call("sum_cells", 0)
+        if status == 2 { test_assert("sum budget exhaustion", fks_error().starts_with("Out of steps")) }
+        else { test_assert("sum completes correctly", status == 0 and fks_global_json("total") == "21") }
+        say "sum {n}: {status}: " + fks_global_json("total") + ": " + fks_heap_cells().to_word() + ": " + fks_error() + ": " + fks_error_line().to_word() + ": " + fks_error_source_line()
+    }
+    initialize()
+    fks_set_budget(0, 1000, 0)
+    test_assert("memory budget remains enforced", fks_call("big", 0) == 2 and fks_error().starts_with("Out of memory"))
+    say "memory bound: " + fks_error() + ": " + fks_error_line().to_word() + ": " + fks_heap_cells().to_word() + ": " + fks_global_json("cells").byte_length().to_word()
+    initialize()
+    test_assert("unbudgeted growth finishes", fks_call("big", 0) == 0)
+    pilot snapshot = fks_global_json("cells")
+    test_assert("unbudgeted growth exact cells", snapshot.byte_length() == 1000001 and snapshot.starts_with("[true,true,") and snapshot.ends_with(",true,true]"))
+    say "unbudgeted cells: " + fks_heap_cells().to_word() + ": " + fks_live_objects().to_word()
+    fks_collect()
+    test_assert("collection retains appended cells", fks_global_json("cells") == snapshot)
+    say "after collection: " + fks_heap_cells().to_word() + ": " + fks_live_objects().to_word()
+}

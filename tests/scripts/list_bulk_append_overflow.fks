@@ -1,0 +1,5 @@
+task build(xs, factor) {
+    for each i in 0..4 { xs.push(i * factor) }
+}
+build([], 9223372036854775807)
+--! integer overflow

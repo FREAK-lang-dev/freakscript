@@ -1,0 +1,15 @@
+task stamp(xs, count, value) {
+    for each i in 0..count { xs.push(value) }
+}
+pilot xs = []
+pilot alias = xs
+pilot ref = [true, "retained", 9.125]
+stamp(xs, 200000, ref)
+for each i in 0..60000 { pilot junk = [i, i, i, i] }
+ref[1] = "changed"
+say alias.length()
+say alias[0]
+say alias[199999]
+--> 200000
+--> [true, "changed", 9.125]
+--> [true, "changed", 9.125]
