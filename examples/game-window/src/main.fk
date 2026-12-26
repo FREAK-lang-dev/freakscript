@@ -71,8 +71,11 @@ task main() -> int {
     pilot mut status = 0
     repeat while poll(handle) {
         pilot now = time::monotonic_ns()
-        status = game_step((now - last) / NS_PER_MS, out)
-        last = now
+        pilot mut elapsed = now - last
+        if elapsed < 0 { elapsed = 0 }
+        status = game_step(elapsed / NS_PER_MS, out)
+        -- Carry the fractional millisecond into the next iteration.
+        last = now - elapsed % NS_PER_MS
         if status != 0 { break }
         ui::begin_frame(handle)
         ui::draw_pixels(handle, 0, 0, width * scale, height * scale, out)

@@ -20,8 +20,8 @@ task frame(w, h, dt) {
     if input::down("escape") { give back false }
     if pixels.length() == 0 {
         repeat w*h times { pixels.push(0) }
-        px = w/2
-        py = h/2
+        px = math::max(0, math::min(w-4, w/2))
+        py = math::max(0, math::min(h-35, h/2))
         paint(w,h,0,h-12,w,12,3)
         for each i in 0..8 {
             pilot tx = (i*w)/8
