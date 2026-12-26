@@ -1,0 +1,4 @@
+pilot xs = [1]
+pilot key = "0"
+say xs["{key}"]
+--! a list index must be an int, got word

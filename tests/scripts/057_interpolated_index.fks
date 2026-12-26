@@ -1,0 +1,33 @@
+pilot mut calls = 0
+task keypart(i) {
+    calls += 1
+    give back i
+}
+pilot m = {"key0": 0, "key1": 1.25, "😀é": "yes", "": "empty", "ab": "joined", "true": 17}
+say m["key{keypart(1)}"]
+say m["{keypart("😀")}{keypart("é")}"]
+say m["{""}"]
+say m["{"a"}{"b"}"]
+say m["{true}"]
+say calls
+shape Echo { prefix: word }
+impl Index for Echo {
+    task index(self, k) => "{self.prefix}{k}"
+}
+pilot e = Echo { prefix: "x:" }
+say e["{keypart(12)}"]
+say calls
+say "[{""}]"
+say "{3}{2}{1}"
+say "{[1,2]}"
+--> 1.25
+--> yes
+--> empty
+--> joined
+--> 17
+--> 3
+--> x:12
+--> 4
+--> []
+--> 321
+--> [1, 2]

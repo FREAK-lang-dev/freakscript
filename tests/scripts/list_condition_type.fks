@@ -1,0 +1,3 @@
+pilot xs = [1]
+if xs[0] { say "wrong" }
+--! a condition needs a bool, got int. There is no truthiness here.

@@ -1,0 +1,46 @@
+use self::core::{fks_reset, fks_load, fks_run, fks_call, fks_push_word, fks_push_json, fks_result_word, fks_result_json, fks_collect, fks_set_budget, fks_error}
+use std::test::{test_assert}
+
+task main() {
+    -- Pushing before first load initializes the VM and protects the value.
+    fks_push_word("warm-start entry")
+    test_assert("load identity", fks_load("word-host", "task identity(v) => v\n"))
+    test_assert("run identity", fks_run() == 0)
+    fks_collect()
+    test_assert("early argument preserved", fks_call("identity", 1) == 0 and fks_result_word() == "warm-start entry")
+
+    fks_push_word("☺🙂é中abc")
+    fks_collect()
+    test_assert("inline argument preserved", fks_call("identity", 1) == 0)
+    pilot owned = fks_result_word()
+    test_assert("exact result bytes", owned == "☺🙂é中abc")
+
+    fks_push_word("long-owned-word over fifteen bytes: Ω")
+    fks_collect()
+    test_assert("external argument preserved", fks_call("identity", 1) == 0 and fks_result_word() == "long-owned-word over fifteen bytes: Ω")
+    test_assert("prior returned word independent", owned == "☺🙂é中abc")
+
+    test_assert("JSON pending input", fks_push_json("[\"short\",\"long-owned-word over fifteen bytes\",\{\"κ\":\"value\"\}]"))
+    fks_collect()
+    test_assert("JSON argument rooted", fks_call("identity", 1) == 0)
+    test_assert("JSON result bytes", fks_result_json() == "[\"short\",\"long-owned-word over fifteen bytes\",\{\"κ\":\"value\"\}]")
+
+    -- A reset drops pending arguments, rather than permitting stale IDs.
+    fks_push_word("discarded")
+    fks_reset()
+    test_assert("reload identity", fks_load("word-host2", "task identity(v) => v\n"))
+    test_assert("rerun identity", fks_run() == 0)
+    fks_push_word("new")
+    fks_collect()
+    test_assert("reset clears pending args", fks_call("identity", 1) == 0 and fks_result_word() == "new")
+    test_assert("owned output outlives reset", owned == "☺🙂é中abc")
+
+    -- Preserve the existing arena-cell memory budget and VM instruction limit
+    -- independently of the word representation.
+    test_assert("load budget task", fks_load("word-budget", "task many() \{\n pilot m = \{\}\n for each i in 0..40000 \{ m[\"x\{i\}\"] = i \}\n give back m\n\}\n"))
+    test_assert("run budget task", fks_run() == 0)
+    fks_set_budget(1000, 0, 0)
+    test_assert("step budget unchanged", fks_call("many", 0) == 2 and fks_error().starts_with("Out of steps"))
+    fks_set_budget(0, 100000, 0)
+    test_assert("arena budget unchanged", fks_call("many", 0) == 2 and fks_error().starts_with("Out of memory:"))
+}

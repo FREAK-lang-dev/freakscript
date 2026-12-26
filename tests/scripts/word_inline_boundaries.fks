@@ -1,0 +1,103 @@
+-- Byte-length boundaries, not character count, select storage internally.
+pilot a = "123456789012345"
+pilot b = "1234567890123456"
+pilot u = "☺🙂é中abc"
+pilot v = "☺🙂é中abcd"
+say [a.byte_length(), b.byte_length(), u.byte_length(), v.byte_length()]
+say [u.length(), v.length(), u[1], v[3]]
+say a + "x"
+say b.slice(0, 15)
+say "{a}"
+say "{b}"
+say "a{0}b"
+say "a{-1}b"
+say "[{-9223372036854775807 - 1}]"
+say "[{9223372036854775807}]"
+say "x{true}:{3.25}:{[1, 2]}"
+say "{1}{2}{3}{4}{5}{6}{7}{8}{9}{0}"
+pilot key = "1234567890"
+pilot m = {a: 1, b: 2, u: 3, v: 4, "": 5}
+say m["{key}12345"]
+say m["{key}123456"]
+say m["☺🙂é中{"abc"}"]
+say m["☺🙂é中{"abcd"}"]
+say m["{""}"]
+-- Independently computed equal low-32-bit FNV-1a hashes. Full byte
+-- equality is still required despite identical probe hashes.
+m["MmWQORsuDM0r"] = 6
+m["dWu39A1MG9aZ"] = 7
+say m["{"MmWQORsuDM0r"}"]
+say m["{"dWu39A1MG9aZ"}"]
+say m.remove("MmWQORsuDM0r")
+say m.has("MmWQORsuDM0r")
+say m["{"dWu39A1MG9aZ"}"]
+m["MmWQORsuDM0r"] = 8
+say m.keys()
+say m["{"MmWQORsuDM0r"}"]
+-- GC/reuse with both external and inline words; entries keep their bytes.
+pilot x = {}
+for each i in 0..40000 {
+    x["short:{i}"] = i
+    x["longer-than-inline:{i}:😀"] = i + 1
+}
+for each i in 0..20000 {
+    x.remove("short:{i}")
+    x.remove("longer-than-inline:{i}:😀")
+}
+for each i in 0..40000 {
+    x["replacement:{i}"] = i + 2
+    x["new-longer-than-inline:{i}:κ"] = i + 3
+}
+pilot mut total = 0
+for each i in 20000..40000 {
+    total += x["short:{i}"]
+    total += x["longer-than-inline:{i}:😀"]
+}
+for each i in 0..40000 {
+    total += x["replacement:{i}"]
+    total += x["new-longer-than-inline:{i}:κ"]
+}
+say x.length()
+say total
+say x.has("short:19999")
+say x.has("longer-than-inline:19999:😀")
+say x.keys()[0]
+say x.keys()[x.length()-1]
+say x.copy() == x
+x.clear()
+x["short:0"] = "value-over-fifteen-bytes"
+say x["short:0"]
+say json::stringify(x)
+--> [15, 16, 15, 16]
+--> [7, 8, "🙂", "中"]
+--> 123456789012345x
+--> 123456789012345
+--> 123456789012345
+--> 1234567890123456
+--> a0b
+--> a-1b
+--> [-9223372036854775808]
+--> [9223372036854775807]
+--> xtrue:3.25:[1, 2]
+--> 1234567890
+--> 1
+--> 2
+--> 3
+--> 4
+--> 5
+--> 6
+--> 7
+--> some(6)
+--> false
+--> 7
+--> ["123456789012345", "1234567890123456", "☺🙂é中abc", "☺🙂é中abcd", "", "dWu39A1MG9aZ", "MmWQORsuDM0r"]
+--> 8
+--> 120000
+--> 2800160000
+--> false
+--> false
+--> short:20000
+--> new-longer-than-inline:39999:κ
+--> true
+--> value-over-fifteen-bytes
+--> {"short:0":"value-over-fifteen-bytes"}

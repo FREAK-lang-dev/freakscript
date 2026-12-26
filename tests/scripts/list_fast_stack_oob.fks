@@ -1,0 +1,4 @@
+task val() => 5
+pilot xs = [true]
+xs[2] = val()
+--! index 2 is out of range for a list of 1

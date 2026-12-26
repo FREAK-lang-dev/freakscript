@@ -1,0 +1,4 @@
+pilot m = {"ok": 1}
+pilot absent = "missing"
+say m["{absent}"]
+--! key "missing" is not in the map

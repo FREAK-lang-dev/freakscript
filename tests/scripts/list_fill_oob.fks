@@ -1,0 +1,9 @@
+task fill(xs, limit) {
+    pilot mut k = 0
+    while k <= limit {
+        xs[k] = true
+        k += 1
+    }
+}
+fill([false, false], 3)
+--! index 2 is out of range for a list of 2

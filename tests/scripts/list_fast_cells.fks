@@ -1,0 +1,49 @@
+-- Non-immediate computed values, literal constants, aliases, and a moving arena.
+pilot mut calls = 0
+task touch(v) {
+    calls += 1
+    give back v
+}
+pilot xs = [nobody, 1, 2.5, "old", false]
+pilot alias = xs
+xs[0] = true
+xs[1] = 7 * 9
+xs[2] = 1.25 + 2.5
+xs[3] = "k{calls}"
+xs[touch(4)] = touch([false, true, nobody])
+say calls
+say alias
+say alias[4][1]
+say alias[4][2]
+alias.push(7.5)
+alias.push(nobody)
+alias.push(true)
+say xs[5]
+say xs[6]
+say xs[7]
+for each i in 0..40000 {
+    pilot junk = [i, "r{i}"]
+    alias.push(junk)
+}
+alias[0] = touch(false)
+alias[2] = touch(9.125)
+alias[3] = touch("after gc")
+say calls
+say xs[0]
+say xs[2]
+say xs[3]
+say xs[8][1]
+say xs[xs.length() - 1][0]
+--> 2
+--> [true, 63, 3.75, "k0", [false, true, nobody]]
+--> true
+--> nobody
+--> 7.5
+--> nobody
+--> true
+--> 5
+--> false
+--> 9.125
+--> after gc
+--> r0
+--> 39999

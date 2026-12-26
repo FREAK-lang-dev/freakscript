@@ -1,0 +1,9 @@
+task fill(xs, stride) {
+    pilot mut k = 1
+    while k <= 1 {
+        xs[k] = true
+        k += stride
+    }
+}
+fill([false, false], 9223372036854775807)
+--! integer overflow

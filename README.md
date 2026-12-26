@@ -52,7 +52,7 @@ both and reports any difference in output, error or exit code.
 programs in Python. Best of three, process start included, on a 4-core
 Linux x64 cloud machine with CPython 3.13:
 
-| bench | v0.1.0 | now | CPython |
+| bench | v0.1.0 | earlier optimized snapshot | CPython |
 |---|---|---|---|
 | fib (calls) | 143 ms | 28 ms | 30 ms |
 | loop (int arithmetic) | 244 ms | 36 ms | 78 ms |
@@ -61,6 +61,13 @@ Linux x64 cloud machine with CPython 3.13:
 | objects (shapes) | 118 ms | 42 ms | 44 ms |
 | sieve (list indexing) | 199 ms | 42 ms | 34 ms |
 | collections (word-keyed maps) | 263 ms | 127 ms | 56 ms |
+
+Newer matched VM qualification (separate hardware/Python cohort; 31 blocks,
+all output bytes checked): [VM performance checkpoint](bench/vm-qualification/README.md).
+All seven medians improved against pinned stock main, with six median wins
+against CPython 3.12.16. Collections is still slower than Python.
+
+A subsequent four-way, same-runner cohort is in [bold VM qualification](bench/vm-bold-qualification/README.md): all seven median wins over CPython 3.12.16; remaining regressions and distinct baselines documented.
 
 ## Embedding
 

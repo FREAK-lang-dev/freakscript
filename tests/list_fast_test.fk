@@ -1,0 +1,32 @@
+use self::core::{fks_reset, fks_load, fks_run, fks_call, fks_resume, fks_host_task, fks_host_name, fks_return_bool, fks_return_word, fks_result_word, fks_error, fks_error_line, fks_error_source_line, fks_set_budget, fks_collect, fks_global_json}
+use std::test::{test_assert}
+
+task main() {
+    fks_reset()
+    fks_host_task("input", "choose", 0)
+    pilot code = "shape Grid \{ cell: bool \}\nimpl Index for Grid \{\n    task index(self, i) => input::choose()\n\}\ntask pick() \{\n    pilot grid = Grid \{ cell: true \}\n    if grid[0] \{ give back \"yes\" \}\n    give back \"no\"\n\}\n"
+    test_assert("host index fixture loads", fks_load("index.fks", code))
+    test_assert("host index fixture runs", fks_run() == 0)
+    test_assert("overloaded conditional index pauses", fks_call("pick", 0) == 1 and fks_host_name() == "input::choose")
+    fks_return_bool(true)
+    test_assert("conditional index follows true after resume", fks_resume() == 0 and fks_result_word() == "yes")
+    test_assert("second index pause", fks_call("pick", 0) == 1)
+    fks_return_bool(false)
+    test_assert("conditional index follows false after resume", fks_resume() == 0 and fks_result_word() == "no")
+    test_assert("third index pause", fks_call("pick", 0) == 1)
+    fks_return_word("not bool")
+    test_assert("conditional index preserves strict boolean diagnostic after resume", fks_resume() == 2 and fks_error().starts_with("a condition needs a bool") and fks_error_line() == 7 and fks_error_source_line() == "    if grid[0] \{ give back \"yes\" \}")
+
+    fks_reset()
+    test_assert("indexed loop loads", fks_load("loop.fks", "task spin() \{\n    pilot cells = [true]\n    while cells[0] \{ cells[0] = true \}\n\}\n"))
+    test_assert("indexed loop declaration runs", fks_run() == 0)
+    fks_set_budget(500, 0, 0)
+    test_assert("fused conditional loop cannot evade step budget", fks_call("spin", 0) == 2 and fks_error().starts_with("Out of steps"))
+
+    fks_reset()
+    test_assert("mixed list with allocation loads", fks_load("cells.fks", "pilot xs = [nobody]\nfor each i in 0..40000 \{\n    xs.push([i, \"k\{i\}\"])\n\}\nxs[0] = 9.125\n"))
+    test_assert("mixed list survives growth/collection", fks_run() == 0)
+    fks_collect()
+    pilot serialized = fks_global_json("xs")
+    test_assert("tagged cells survive moving GC", serialized.starts_with("[9.125,[0,\"k0\"]") and serialized.ends_with("[39999,\"k39999\"]]"))
+}

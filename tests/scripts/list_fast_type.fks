@@ -1,0 +1,3 @@
+pilot xs = [1]
+xs[true] = nobody
+--! a list index must be an int
