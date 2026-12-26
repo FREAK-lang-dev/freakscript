@@ -608,9 +608,22 @@ task list_new(cap: int) -> int {
 }
 
 task list_push(id: int, t: int, i: int, f: num) -> void {
-    ob_reserve(id, ob_len(id) + 1)
-    slot_set(ob_start(id) + ob_len(id), t, i, f)
-    ob_len_set(id, ob_len(id) + 1)
+    pilot n = ob_len(id)
+    ob_reserve(id, n + 1)
+    slot_set(ob_start(id) + n, t, i, f)
+    ob_len_set(id, n + 1)
+}
+
+-- The stack and arena use the same (tag, payload bits) cell layout.
+-- The stack argument remains valid across arena growth; the arena base need
+-- not. Copy both words only after reserving the destination.
+task list_push_stack(id: int, from: int) -> void {
+    pilot n = ob_len(id)
+    ob_reserve(id, n + 1)
+    pilot to = ob_start(id) + n
+    ar_t_set(to, vs_t(from))
+    ar_i_set(to, vs_i(from))
+    ob_len_set(id, n + 1)
 }
 
 task list_push_word(id: int, w: word) -> void { list_push(id, T_WORD, str_new(w), 0.0) }
@@ -981,6 +994,11 @@ task values_compare(t1: int, i1: int, f1: num, t2: int, i2: int, f2: num) -> int
 pilot mut k_t: List<int> = []
 pilot mut k_i: List<int> = []
 pilot mut k_f: List<num> = []
+-- Reserved by fks_reset_state before any unit. Unlike a small int
+-- immediate, these require their own tags in the value file.
+pilot mut k_nobody = 0
+pilot mut k_false = 0
+pilot mut k_true = 0
 
 task const_add(t: int, i: int, f: num) -> int {
     k_t.push(t)
@@ -5680,7 +5698,7 @@ task invoke_cached(w: int) -> void {
         pilot how = found & 3
         if how == 2 {
             if argc == 1 {
-                list_push(i, vs_t(sp - 1), vs_i(sp - 1), vs_f(sp - 1))
+                list_push_stack(i, sp - 1)
                 sp = at + 1
                 vs_t_set(at, T_NOBODY)
                 vs_i_set(at, 0)
@@ -6054,7 +6072,22 @@ task vm_loop() -> int {
                 }
             }
             117 -> {
-                -- F_INDEX
+                -- F_INDEX, optionally with its following false jump.
+                -- Only a checked list bool can skip the result stack slot.
+                if (w & F_INDEX_CONDITION) != 0 {
+                    if ta == T_LIST and tb == T_INT and xb >= 0 and xb < ob_len(xa) {
+                        pilot q = ob_start(xa) + xb
+                        if ar_t(q) == T_BOOL {
+                            if ar_i(q) == 0 { pc = code(pc) >> 8 } else { pc += 1 }
+                            continue
+                        }
+                    }
+                    -- A non-bool element, another kind of receiver, or a
+                    -- failing index must go through the ordinary instruction
+                    -- and original condition follower (possibly via a call).
+                    if unfuse(a, b, depth) { index_op() }
+                    continue
+                }
                 pilot mut hit = false
                 if ta == T_LIST and tb == T_INT {
                     if xb >= 0 and xb < ob_len(xa) {
@@ -6078,6 +6111,26 @@ task vm_loop() -> int {
                 -- F_SET_INDEX: a[b] = c, where c is a source
                 pilot c = w >> 44
                 pilot mut hit = false
+                if c == 0 and a == 0 and b == 0 {
+                    -- A value already on the stack means all three operands
+                    -- live there. The shared two-operand decode above popped
+                    -- the value and index, not the index and receiver. Use
+                    -- the saved depth to access the actual checked triple.
+                    pilot obj = depth - 3
+                    pilot ix = obj + 1
+                    pilot value = ix + 1
+                    if vs_t(obj) == T_LIST and vs_t(ix) == T_INT {
+                        pilot id = vs_i(obj)
+                        pilot k = vs_i(ix)
+                        if k >= 0 and k < ob_len(id) {
+                            pilot q = ob_start(id) + k
+                            ar_t_set(q, vs_t(value))
+                            ar_i_set(q, vs_i(value))
+                            sp = obj
+                            hit = true
+                        }
+                    }
+                }
                 if c != 0 and ta == T_LIST and tb == T_INT {
                     if xb >= 0 and xb < ob_len(xa) {
                         pilot q = ob_start(xa) + xb
@@ -6341,6 +6394,7 @@ task make_closure() -> void {
 --   bits 8-25   operand a
 --   bits 26-43  operand b
 --   bits 44-61  the destination c (or a third operand)
+--   bit 62      F_INDEX condition flag (with a following false jump)
 -- An operand is 0 for the stack top (popped, or pushed as a destination),
 -- 1 .. CONST0-1 for a global, CONST0 .. STACK0-1 for a constant,
 -- IMM0 .. LOCAL0-1 for a small int (IMM_ZERO is 0) and LOCAL0 + slot for a
@@ -6363,6 +6417,9 @@ fixed pilot F_CMP = 105
 -- the same six, then a F_JUMP_IF_FALSE or F_JUMP_IF_TRUE follows
 fixed pilot F_CMP_JUMP = 111
 fixed pilot F_INDEX = 117
+-- Packed operands end at bit 61. This flag instead marks an indexed
+-- condition: the following F_JUMP_IF_FALSE remains the slow path.
+fixed pilot F_INDEX_CONDITION = 4611686018427387904
 fixed pilot F_SET_INDEX = 118
 fixed pilot F_GET_FIELD = 119
 fixed pilot F_SET_FIELD = 120
@@ -6627,6 +6684,15 @@ task fuse_one(at: int) -> int {
         fz_hold(fz_code[at + 1] + 1, at)
         give back next
     }
+    if op == OP_NOBODY or op == OP_FALSE or op == OP_TRUE {
+        -- Literal values are immutable, so the fuser can delay their push
+        -- just like any other constant. Keep the existing source line.
+        pilot mut k = k_nobody
+        if op == OP_FALSE { k = k_false }
+        if op == OP_TRUE { k = k_true }
+        fz_hold(CONST0 + k, at)
+        give back next
+    }
     if op == OP_CONST {
         pilot c = fz_code[at + 1]
         if k_t[c] == T_INT and k_i[c] >= IMM0 - IMM_ZERO and k_i[c] < LOCAL0 - IMM_ZERO {
@@ -6659,6 +6725,11 @@ task fuse_one(at: int) -> int {
         pilot b = fz_take()
         pilot a = fz_take()
         fz_flush(0)
+        if next < fz_code.length() and fz_lead[next] == 0 and fz_code[next] == OP_JUMP_IF_FALSE {
+            fz_out(F_INDEX | (a << 8) | (b << 26) | F_INDEX_CONDITION, at)
+            fz_jump(F_JUMP_IF_FALSE, fz_final(fz_code[next + 1] - fz_from), next)
+            give back next + 2
+        }
         give back fz_with_dest(F_INDEX, a, b, at, next)
     }
     if op == OP_GET_FIELD and fz_code[at + 1] < OPERAND_END {
@@ -9525,6 +9596,9 @@ task fks_reset_state() -> void {
     k_t.clear()
     k_i.clear()
     k_f.clear()
+    k_nobody = const_add(T_NOBODY, 0, 0.0)
+    k_false = const_add(T_BOOL, 0, 0.0)
+    k_true = const_add(T_BOOL, 1, 0.0)
     pr_name.clear()
     pr_arity.clear()
     pr_entry.clear()

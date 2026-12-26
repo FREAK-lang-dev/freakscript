@@ -107,3 +107,5 @@ game_packed = "tests/game_packed_test.fk"
 game_packed_return = "tests/game_packed_return_test.fk"
 game_sprite = "tests/game_sprite_test.fk"
 process_run = "tests/process_run_test.fk"
+
+list_fast = "tests/list_fast_test.fk"
