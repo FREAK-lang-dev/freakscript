@@ -1,0 +1,12 @@
+pilot p = []
+pilot sprite = []
+repeat 160*90 times { p.push(0) }
+repeat 16*16 times with k { sprite.push(k%4) }
+task frame(w,h,dt) {
+    for each k in 0..p.length() { p[k] = 0 }
+    repeat 24 times with i {
+        gfx::blit(p,w,h,sprite,16,16,(i*31)%(w+16)-16,(i*17)%(h+16)-16,0)
+    }
+    gfx::present(p,[0,16711680,65280,255])
+    give back true
+}
