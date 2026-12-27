@@ -1959,6 +1959,13 @@ task infix_loop(prec: int) -> void {
         }
         if c_did_assign { give back }
         infix(p)
+        -- Comparisons and ranges are non-associative. The right operand
+        -- already consumed all tighter operators; explicit nesting starts
+        -- a separate expression and is checked normally.
+        if c_ok() and (p == P_CMP or p == P_RANGE) and infix_prec() == p and not tnl(0) {
+            c_fail("'{ttext(0)}' cannot be chained without parentheses")
+            give back
+        }
     }
 }
 
@@ -3859,6 +3866,10 @@ task for_each() -> void {
         pilot lo = add_local(N_TMP)
         c_temp = 0
         sub_expr(P_BOR)
+        if c_ok() and (at_p("..") or at_p("..=")) {
+            c_fail("'{ttext(0)}' cannot be chained without parentheses")
+            give back
+        }
         pilot hi = add_local(N_TMP)
         if at_k("step") {
             advance()
