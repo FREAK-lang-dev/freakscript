@@ -2700,6 +2700,9 @@ task compile_function(kind: int, name: int, copy_mode: bool) -> int {
             pilot slot = add_local(pname)
             pilot mut td = 0 - 1
             if accept_p(":") { td = parse_type() }
+            -- Parameters are mutable bindings with the same assignment
+            -- annotation as ordinary locals and captured upvalues.
+            lc_type[local_abs(slot)] = td
             ptypes.push(td)
             arity += 1
             if not accept_p(",") { break }

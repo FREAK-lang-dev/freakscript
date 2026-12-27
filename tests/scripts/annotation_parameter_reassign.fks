@@ -1,0 +1,37 @@
+task integer(x: int) {
+    x = 10
+    x += 2
+    say x
+}
+task number(x: num) {
+    say type_of(x)
+    x = 2
+    say type_of(x)
+    x += 3
+    say x
+    pilot f = || { x = 8; say type_of(x) }
+    f()
+    say x
+}
+task local() {
+    pilot x: int = 1
+    x += 3
+    say x
+    pilot y: num = 1
+    y = 7
+    say type_of(y)
+}
+pilot closure = |x: num| { x = 2; give back type_of(x) }
+integer(1)
+number(1)
+local()
+say closure(1)
+--> 12
+--> num
+--> num
+--> 5
+--> num
+--> 8
+--> 4
+--> num
+--> num

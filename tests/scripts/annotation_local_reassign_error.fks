@@ -1,0 +1,6 @@
+task reject() {
+    pilot x: int = 1
+    x = "bad"
+}
+reject()
+--! Expected int, got word. That's not who you are.

@@ -1,0 +1,5 @@
+task reject(x: int) {
+    x = "bad"
+}
+reject(1)
+--! Expected int, got word. That's not who you are.
