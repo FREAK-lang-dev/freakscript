@@ -2734,8 +2734,14 @@ task compile_function(kind: int, name: int, copy_mode: bool) -> int {
         }
         emit_return_path()
     } else if kind == FN_CLOSURE and not at_p("{") {
-        -- |x| expr
-        sub_expr(P_PIPE)
+        -- The Bible permits bare output/curse statements as closure bodies.
+        -- Keep => expressions (including maps) and ordinary calls distinct.
+        if at_k("say") or at_k("curse") or at_k("panic") {
+            statement(false)
+            emit(OP_NOBODY)
+        } else {
+            sub_expr(P_PIPE)
+        }
         emit_return_path()
     } else {
         compile_block(false)
