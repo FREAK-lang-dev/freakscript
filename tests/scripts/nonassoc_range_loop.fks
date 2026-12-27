@@ -1,0 +1,2 @@
+for each n in 0..2..3 { say n }
+--! '..' cannot be chained without parentheses

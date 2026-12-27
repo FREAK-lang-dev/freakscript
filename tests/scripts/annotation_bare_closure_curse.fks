@@ -1,0 +1,3 @@
+pilot fail = || curse "bare closure failure"
+fail()
+--! bare closure failure

@@ -1,0 +1,2 @@
+say 1 < 2 < 3
+--! '<' cannot be chained without parentheses

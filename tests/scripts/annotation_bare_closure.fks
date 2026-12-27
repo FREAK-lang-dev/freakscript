@@ -1,0 +1,27 @@
+pilot hello = || say "hi"
+hello()
+say hello()
+pilot report = |x: int| say x + 1
+report(4)
+task captured(n: int) {
+    pilot f = || say n
+    n = 9
+    give back f
+}
+captured(2)()
+pilot mapped = |x| => {"value": x}
+say mapped(6)["value"]
+pilot expression = |x| x * 2
+say expression(4)
+pilot get_writer = (|| write)
+pilot w = get_writer()
+w("written")
+say "!"
+--> hi
+--> hi
+--> nobody
+--> 5
+--> 9
+--> 6
+--> 8
+--> written!
