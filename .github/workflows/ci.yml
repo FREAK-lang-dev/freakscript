@@ -68,7 +68,9 @@ jobs:
           test "$out" = "hai from fks"
 
       - name: Common core matches FREAK (bible section 12)
-        run: sh tests/common_check.sh "$PWD/cli/src/main"
+        run: |
+          python3 tests/common_check_test.py
+          sh tests/common_check.sh "$PWD/cli/src/main"
 
       - name: Experimental game host smoke
         run: |

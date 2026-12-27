@@ -501,7 +501,10 @@ A FREAK program that uses only the following means the same thing in FREAK
 (0.16.x / V4) and in FreakScript:
 
 - `pilot`, `fixed pilot`, `pilot mut`, annotations on bindings and params;
-- `task` with `{}`, `=>` and `done` bodies, `give back`, recursion;
+- `task` with `{}` bodies, `give back`, recursion. FreakScript also supports
+  `=>` and `done` bodies (§7); FREAK 0.16.1 V3.5 rejects those forms, so
+  they are not included in the matched V3.5 common-core corpus. V4
+  conformance for these forms is a separate qualification;
 - `say`, word interpolation `{name}`, word methods `length` (on ASCII
   text), `upper`, `lower`, `trim`, `contains`, `starts_with`, `ends_with`,
   `replace`;
@@ -525,7 +528,8 @@ integers (`tiny`, `uint`, `float32`, `big`) or compile-time layout.
 `word.length()` counts characters in FreakScript and in V4, bytes in V3.5.
 
 The `tests/common/` corpus is built with FREAK and run with `fks`, and the
-outputs must match (`tests/common_check.sh path/to/fks`).
+both executables must exit successfully and their stdout and stderr must
+match byte for byte (`tests/common_check.sh path/to/fks`).
 
 ---
 

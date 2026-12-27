@@ -1,0 +1,23 @@
+-- Common core: typed tasks, fixed bindings, brace bodies,
+-- conditional logic, mutable loop counters and word interpolation.
+task twice(x: int) -> int { give back x * 2 }
+task accumulate(limit: int) -> int {
+    pilot mut i = 0
+    pilot mut total = 0
+    repeat while i < limit {
+        i += 1
+        if i == 2 { continue }
+        if i == 5 { break }
+        total += twice(i)
+    }
+    give back total
+}
+
+task main() {
+    fixed pilot limit = 8
+    pilot sum: int = accumulate(limit)
+    say "total {sum}"
+    say (sum == 16) and not (sum < 0)
+    pilot name = " Pilot "
+    say name.trim().to_lower()
+}
