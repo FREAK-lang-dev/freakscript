@@ -1,0 +1,10 @@
+task setter(x: int) {
+    pilot make = || {
+        pilot change = || { x = "bad" }
+        give back change
+    }
+    give back make()
+}
+pilot set = setter(1)
+set()
+--! Expected int, got word. That's not who you are.
